@@ -18,7 +18,7 @@
 
 - [x] Tested and verified
 
-# Script Manager (Rust + Iced)
+# Startup Manager (Rust + Iced)
 
 Runs scripts at manager start (with optional delay) or at specific times, lives in the
 system tray, and gives every script a Kill button.
