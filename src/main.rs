@@ -2,33 +2,90 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, Timelike};
 use iced::widget::{
-    button, checkbox, column, container, horizontal_space, mouse_area, opaque, row, scrollable,
-    stack, text, text_input,
+    button, checkbox, column, container, horizontal_space, mouse_area, opaque, pick_list, row,
+    scrollable, stack, text, text_input, tooltip,
 };
 use iced::{
     window, Alignment, Background, Border, Color, Element, Font, Length, Padding, Size,
     Subscription, Task, Theme,
 };
+use iced::Point;
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
+use std::collections::VecDeque;
 #[cfg(windows)]
 use tray_icon::menu::ContextMenu;
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+#[cfg(windows)]
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+#[cfg(windows)]
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-const APP_NAME: &str = "ScriptManager";
+const APP_NAME: &str = "StartupManager";
+const APP_TITLE: &str = "Startup Manager";
+/// Name used before the rename; its settings folder is migrated and its autostart entry removed.
+const LEGACY_APP_NAME: &str = "ScriptManager";
+
+// Layout
+const PAD: f32 = 14.0;
+const DIVIDER_W: f32 = 12.0;
+const MIN_LEFT: f32 = 230.0;
+const MIN_RIGHT: f32 = 220.0;
+const MIN_WINDOW: (f32, f32) = (550.0, 300.0);
+
+// Integrated console / log viewer
+const CONSOLE_CAP: usize = 100_000; // bytes kept in memory per entry
+const VIEW_LINES: usize = 400; // lines drawn on screen
+const LOG_TAIL: u64 = 100_000; // bytes read from a saved log
 const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
-// Segoe MDL2 Assets (Win10) / Segoe Fluent Icons (Win11) share these code points.
-const ICON_EDIT: char = '\u{E70F}';
-const ICON_VIEW: char = '\u{E7B3}';
-const ICON_CLOCK: char = '\u{E916}';
+// Windows menu ids (fixed strings).
+#[cfg(windows)]
+const ID_SHOW: &str = "sm_show";
+#[cfg(windows)]
+const ID_QUIT: &str = "sm_quit";
+#[cfg(windows)]
+const ID_CUT: &str = "sm_cut";
+#[cfg(windows)]
+const ID_COPY: &str = "sm_copy";
+#[cfg(windows)]
+const ID_PASTE: &str = "sm_paste";
+
+#[cfg(windows)]
+const AUTOSTART_LABEL: &str = "Start with Windows";
+#[cfg(not(windows))]
+const AUTOSTART_LABEL: &str = "Start at login";
+
+#[cfg(windows)]
+const PH_COMMAND: &str = "py   |   pwsh   |   cmd   |   node";
+#[cfg(not(windows))]
+const PH_COMMAND: &str = "python3   |   bash   |   pwsh   |   node";
+#[cfg(windows)]
+const PH_ARGS: &str = r#"-u "C:\scripts\job.py" --verbose"#;
+#[cfg(not(windows))]
+const PH_ARGS: &str = r#"-u "/home/me/scripts/job.py" --verbose"#;
+#[cfg(windows)]
+const PH_DIR: &str = r"C:\scripts";
+#[cfg(not(windows))]
+const PH_DIR: &str = "/home/me/scripts";
+
+/// Marker icons. Windows uses an icon font; Linux uses plain Unicode symbols.
+#[derive(Clone, Copy)]
+enum Glyph {
+    Edit,
+    View,
+    Clock,
+    Settings,
+}
 
 const GREEN: Color = Color::from_rgb(0.25, 0.80, 0.35);
 const RED: Color = Color::from_rgb(0.95, 0.35, 0.35);
@@ -122,11 +179,81 @@ impl Script {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum ConsoleFontStyle {
+    #[default]
+    Regular,
+    Bold,
+    Italic,
+    BoldItalic,
+}
+
+const FONT_STYLES: &[ConsoleFontStyle] = &[
+    ConsoleFontStyle::Regular,
+    ConsoleFontStyle::Bold,
+    ConsoleFontStyle::Italic,
+    ConsoleFontStyle::BoldItalic,
+];
+
+impl ConsoleFontStyle {
+    fn is_bold(self) -> bool {
+        matches!(self, Self::Bold | Self::BoldItalic)
+    }
+    fn is_italic(self) -> bool {
+        matches!(self, Self::Italic | Self::BoldItalic)
+    }
+}
+
+impl std::fmt::Display for ConsoleFontStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Regular => "Regular",
+            Self::Bold => "Bold",
+            Self::Italic => "Italic",
+            Self::BoldItalic => "Bold Italic",
+        })
+    }
+}
+
+/// App-wide settings (Settings dialog).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    /// Font family of the console / log viewer. Empty = system monospace font.
+    console_font: String,
+    console_font_style: ConsoleFontStyle,
+    console_font_size: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            console_font: String::new(),
+            console_font_style: ConsoleFontStyle::Regular,
+            console_font_size: 13.0,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Config {
     scripts: Vec<Script>,
     start_with_windows: bool,
+    settings: Settings,
+    /// Width in pixels of the entry list (the divider position).
+    left_width: f32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            scripts: Vec::new(),
+            start_with_windows: false,
+            settings: Settings::default(),
+            left_width: 430.0,
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -167,6 +294,7 @@ enum Field {
     WorkDir,
     Delay,
     Times,
+    FontName,
 }
 
 fn field_id(f: Field) -> text_input::Id {
@@ -177,15 +305,20 @@ fn field_id(f: Field) -> text_input::Id {
         Field::WorkDir => "f_workdir",
         Field::Delay => "f_delay",
         Field::Times => "f_times",
+        Field::FontName => "f_fontname",
     })
 }
 
 // ───────────────────────────── Persistence / import / export ─────────────────────────────
 
 fn data_dir() -> PathBuf {
-    let dir = dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(APP_NAME);
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join(APP_NAME);
+    let old = base.join(LEGACY_APP_NAME);
+    // First start after the rename: keep the user's entries and logs.
+    if !dir.exists() && old.exists() {
+        let _ = fs::rename(&old, &dir);
+    }
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -233,35 +366,221 @@ async fn import_dialog() -> Result<Option<Vec<Script>>, String> {
     }
 }
 
+// ───────────────────────────── Output capture (console + log files) ─────────────────────────────
+
+/// Live output of one entry (stdout and stderr interleaved), capped at `CONSOLE_CAP` bytes.
+type SharedConsole = Arc<Mutex<String>>;
+
+/// Does the manager capture this entry's output? (Windows: not when it has its own console.)
+fn uses_pipes(s: &Script) -> bool {
+    #[cfg(windows)]
+    {
+        !s.show_console
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = s;
+        true
+    }
+}
+
+fn log_file_path(s: &Script, log_dir: &Path) -> PathBuf {
+    let safe: String = s
+        .name
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    log_dir.join(format!("{}_{}.log", s.id, safe))
+}
+
+/// Newest log file of an entry (its name may have changed since the log was written).
+fn find_log(log_dir: &Path, id: u64) -> Option<PathBuf> {
+    let prefix = format!("{id}_");
+    fs::read_dir(log_dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with(&prefix) && name.ends_with(".log")
+        })
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .map(|e| e.path())
+}
+
+fn read_log_tail(path: &Path, max: u64) -> String {
+    let Ok(mut file) = File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max {
+        let _ = file.seek(SeekFrom::Start(len - max));
+    }
+    let mut bytes = Vec::new();
+    let _ = file.read_to_end(&mut bytes);
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if len > max {
+        // The cut usually lands mid-line: drop the partial first line.
+        if let Some((_, rest)) = text.split_once('\n') {
+            text = rest.to_string();
+        }
+    }
+    clean_output(&text)
+}
+
+fn append_log(path: &Path, text: &str) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+
+fn push_console(console: &SharedConsole, text: &str) {
+    if let Ok(mut buf) = console.lock() {
+        buf.push_str(text);
+        if buf.len() > CONSOLE_CAP {
+            let mut cut = buf.len() - CONSOLE_CAP * 3 / 4;
+            while !buf.is_char_boundary(cut) {
+                cut += 1;
+            }
+            if let Some(i) = buf[cut..].find('\n') {
+                cut += i + 1;
+            }
+            buf.drain(..cut);
+        }
+    }
+}
+
+/// Removes ANSI colour/cursor sequences and carriage returns, which a plain text view cannot show.
+fn clean_output(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    while let Some(n) = chars.next() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(n) = chars.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\r' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn tail_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= n {
+        text.to_string()
+    } else {
+        lines[lines.len() - n..].join("\n")
+    }
+}
+
+/// Reads one pipe line by line into the live console and the log file.
+fn pump<R: Read + Send + 'static>(reader: R, console: SharedConsole, log: Arc<Mutex<File>>) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(reader);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    if let Ok(mut f) = log.lock() {
+                        let _ = f.write_all(line.as_bytes());
+                    }
+                    push_console(&console, &clean_output(&line));
+                }
+            }
+        }
+    });
+}
+
+/// Font families must be `&'static str`; typed names are kept in a small cache.
+fn intern(name: &str) -> &'static str {
+    static CACHE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = cache.iter().find(|c| **c == name) {
+        return *found;
+    }
+    let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
+    cache.push(leaked);
+    leaked
+}
+
 // ───────────────────────────── Executable lookup (PATH) ─────────────────────────────
 
-/// Looks for `<cmd>.exe` / `<cmd>.com` in every directory listed in PATH.
+fn candidate_names(cmd: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let has_ext = Path::new(cmd)
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"))
+            .unwrap_or(false);
+        if has_ext {
+            vec![cmd.to_string()]
+        } else {
+            vec![format!("{cmd}.exe"), format!("{cmd}.com")]
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        vec![cmd.to_string()]
+    }
+}
+
+/// Windows: a regular file. Unix: a regular file with an execute bit.
+fn is_runnable_file(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        p.metadata()
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// Looks for the command in every directory listed in PATH
+/// (Windows: `<cmd>.exe` / `<cmd>.com`, Linux: an executable file named `<cmd>`).
 fn find_executable(cmd: &str) -> bool {
     let cmd = cmd.trim().trim_matches('"');
     if cmd.is_empty() {
         return false;
     }
-    let path = Path::new(cmd);
-    let has_ext = path
-        .extension()
-        .map(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"))
-        .unwrap_or(false);
-
-    let names: Vec<String> = if has_ext {
-        vec![cmd.to_string()]
-    } else {
-        vec![format!("{cmd}.exe"), format!("{cmd}.com")]
-    };
+    let names = candidate_names(cmd);
 
     // Explicit path (contains a separator): check it directly.
     if cmd.contains('\\') || cmd.contains('/') {
-        return names.iter().any(|n| Path::new(n).is_file());
+        return names.iter().any(|n| is_runnable_file(Path::new(n)));
     }
 
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&paths).any(|dir| names.iter().any(|n| dir.join(n).is_file()))
+    std::env::split_paths(&paths).any(|dir| names.iter().any(|n| is_runnable_file(&dir.join(n))))
 }
 
 // ───────────────────────────── Process handling ─────────────────────────────
@@ -271,7 +590,13 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
-fn launch(s: &Script, log_dir: &Path) -> std::io::Result<Child> {
+/// Linux only: environment variables the manager changed for itself
+/// (see `prepare_linux_session`). Scripts get the original values back.
+#[cfg(target_os = "linux")]
+static ORIGINAL_ENV: std::sync::OnceLock<Vec<(&'static str, Option<std::ffi::OsString>)>> =
+    std::sync::OnceLock::new();
+
+fn launch(s: &Script, log_dir: &Path, console: &SharedConsole) -> std::io::Result<Child> {
     if s.command.trim().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -285,6 +610,7 @@ fn launch(s: &Script, log_dir: &Path) -> std::io::Result<Child> {
     {
         use std::os::windows::process::CommandExt;
         if !s.args.trim().is_empty() {
+            // Pass arguments verbatim, so quoting works like in cmd/PowerShell.
             cmd.raw_arg(s.args.trim());
         }
         cmd.creation_flags(if s.show_console {
@@ -293,29 +619,80 @@ fn launch(s: &Script, log_dir: &Path) -> std::io::Result<Child> {
             CREATE_NO_WINDOW
         });
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        cmd.args(s.args.split_whitespace());
+        use std::os::unix::process::CommandExt;
+        // Shell-style splitting (quotes and backslashes); no variable/~ expansion.
+        match shlex::split(&s.args) {
+            Some(args) => {
+                cmd.args(args);
+            }
+            None => {
+                cmd.args(s.args.split_whitespace());
+            }
+        }
+        // Own process group, so Kill can take down the whole tree.
+        cmd.process_group(0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(saved) = ORIGINAL_ENV.get() {
+            for (key, value) in saved {
+                match value {
+                    Some(v) => {
+                        cmd.env(key, v);
+                    }
+                    None => {
+                        cmd.env_remove(key);
+                    }
+                }
+            }
+        }
     }
 
     if !s.working_dir.trim().is_empty() {
         cmd.current_dir(s.working_dir.trim());
     }
 
-    if !s.show_console {
-        let safe: String = s
-            .name
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { '_' })
-            .collect();
-        let log_path = log_dir.join(format!("{}_{}.log", s.id, safe));
-        let file = OpenOptions::new().create(true).append(true).open(log_path)?;
+    // Output goes through pipes into the integrated console and the log file.
+    // (Windows only: an entry with "own console window" keeps a real console instead.)
+    let log_file = if uses_pipes(s) {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_file_path(s, log_dir))?;
         cmd.stdin(Stdio::null())
-            .stdout(Stdio::from(file.try_clone()?))
-            .stderr(Stdio::from(file));
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // Python buffers piped output unless told otherwise.
+            .env("PYTHONUNBUFFERED", "1");
+        Some(file)
+    } else {
+        None
+    };
+
+    let mut child = cmd.spawn()?;
+
+    if let Some(file) = log_file {
+        let log = Arc::new(Mutex::new(file));
+        let header = format!(
+            "\n=== Started {} (PID {}) ===\n",
+            Local::now().format("%Y-%m-%d %H:%M:%S"),
+            child.id()
+        );
+        if let Ok(mut f) = log.lock() {
+            let _ = f.write_all(header.as_bytes());
+        }
+        push_console(console, &header);
+        if let Some(out) = child.stdout.take() {
+            pump(out, console.clone(), log.clone());
+        }
+        if let Some(err) = child.stderr.take() {
+            pump(err, console.clone(), log.clone());
+        }
     }
 
-    cmd.spawn()
+    Ok(child)
 }
 
 /// Kill the process and everything it spawned.
@@ -328,11 +705,18 @@ fn kill_tree(child: &mut Child) {
             .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
+    #[cfg(unix)]
+    {
+        // Negative pid = the whole process group created in `launch`.
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
 
-// ───────────────────────────── Windows helpers ─────────────────────────────
+// ───────────────────────────── Platform helpers ─────────────────────────────
 
 #[cfg(windows)]
 fn set_autostart(enable: bool) -> Result<(), String> {
@@ -343,6 +727,7 @@ fn set_autostart(enable: bool) -> Result<(), String> {
     let (key, _) = hkcu
         .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
         .map_err(|e| e.to_string())?;
+    let _ = key.delete_value(LEGACY_APP_NAME);
     if enable {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         key.set_value(APP_NAME, &format!("\"{}\" --minimized", exe.display()))
@@ -353,9 +738,40 @@ fn set_autostart(enable: bool) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
+/// Linux: an XDG autostart entry in ~/.config/autostart.
+#[cfg(target_os = "linux")]
+fn set_autostart(enable: bool) -> Result<(), String> {
+    let dir = dirs::config_dir()
+        .ok_or("no config directory")?
+        .join("autostart");
+    let file = dir.join("startup-manager.desktop");
+    let _ = fs::remove_file(dir.join("script-manager.desktop")); // pre-rename entry
+    if enable {
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exec = exe
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Startup Manager\n\
+             Comment=Runs scripts at login and lives in the system tray\n\
+             Exec=\"{exec}\" --minimized\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        );
+        fs::write(file, entry).map_err(|e| e.to_string())
+    } else {
+        match fs::remove_file(file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn set_autostart(_enable: bool) -> Result<(), String> {
-    Err("Autostart registration is only implemented for Windows".into())
+    Err("Autostart is only implemented for Windows and Linux".into())
 }
 
 /// Windows 11 starts at build 22000.
@@ -372,12 +788,22 @@ fn is_windows_11() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(windows))]
-fn is_windows_11() -> bool {
-    false
+/// Win11 ships "Segoe Fluent Icons"; Win10 ships "Segoe MDL2 Assets".
+#[cfg(windows)]
+fn pick_icon_font() -> Font {
+    if is_windows_11() {
+        Font::with_name("Segoe Fluent Icons")
+    } else {
+        Font::with_name("Segoe MDL2 Assets")
+    }
 }
 
-/// Injects Ctrl+<key> into the focused control (used by the Cut/Copy/Paste menu).
+#[cfg(not(windows))]
+fn pick_icon_font() -> Font {
+    Font::DEFAULT
+}
+
+/// Windows: injects Ctrl+<key> into the focused control (used by the Cut/Copy/Paste menu).
 #[cfg(windows)]
 fn send_ctrl_combo(key: u16) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -406,34 +832,62 @@ fn send_ctrl_combo(key: u16) {
     }
 }
 
-#[cfg(not(windows))]
-fn send_ctrl_combo(_key: u16) {}
+/// Linux: winit cannot hide a window on Wayland, which "hide to tray" needs. So, unless the
+/// user opts out with SCRIPT_MANAGER_WAYLAND=1, run through XWayland. Scripts started by the
+/// manager get the original environment back (see `ORIGINAL_ENV`).
+#[cfg(target_os = "linux")]
+fn prepare_linux_session() {
+    if std::env::var_os("SCRIPT_MANAGER_WAYLAND").is_some()
+        || std::env::var_os("DISPLAY").is_none()
+    {
+        return;
+    }
+    let Some(wayland) = std::env::var_os("WAYLAND_DISPLAY") else {
+        return; // already an X11 session
+    };
+    let session = std::env::var_os("XDG_SESSION_TYPE");
+    let _ = ORIGINAL_ENV.set(vec![
+        ("WAYLAND_DISPLAY", Some(wayland)),
+        ("XDG_SESSION_TYPE", session),
+    ]);
+    std::env::remove_var("WAYLAND_DISPLAY");
+    std::env::set_var("XDG_SESSION_TYPE", "x11");
+}
 
 // ───────────────────────────── Single instance ─────────────────────────────
 
-/// A named, auto-reset Win32 event doubles as the "is it already running?" check and as
-/// the signal telling the running instance to show its window.
+/// Windows: a named, auto-reset event is both the "already running?" check and the signal
+/// telling the running instance to show its window.
 #[cfg(windows)]
 mod single {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
     use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
+    pub struct Guard(isize);
+
+    impl Guard {
+        /// true once if another instance asked us to show the window.
+        pub fn poll(&self) -> bool {
+            self.0 != 0 && unsafe { WaitForSingleObject(self.0 as HANDLE, 0) == WAIT_OBJECT_0 }
+        }
+    }
+
     pub enum Instance {
-        First(isize),
+        First(Guard),
         Already,
     }
 
     /// `signal`: ask an already-running instance to show its window.
     pub fn acquire(signal: bool) -> Instance {
-        let name: Vec<u16> = "Local\\ScriptManager_ShowWindow"
+        let name: Vec<u16> = "Local\\StartupManager_ShowWindow"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
         unsafe {
             let h = CreateEventW(std::ptr::null(), 0, 0, name.as_ptr());
             if h.is_null() {
-                return Instance::First(0); // could not create it: do not block startup
+                return Instance::First(Guard(0)); // could not create it: do not block startup
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 if signal {
@@ -443,32 +897,73 @@ mod single {
                 }
                 return Instance::Already;
             }
-            Instance::First(h as isize)
+            Instance::First(Guard(h as isize))
         }
-    }
-
-    pub fn poll(handle: isize) -> bool {
-        handle != 0 && unsafe { WaitForSingleObject(handle as HANDLE, 0) == WAIT_OBJECT_0 }
     }
 }
 
+/// Linux: a Unix socket in the runtime dir. If connecting works, an instance is already
+/// running; a stale socket file (nobody listening) is replaced.
 #[cfg(not(windows))]
 mod single {
+    use std::io::Write;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+
+    pub struct Guard(Option<UnixListener>);
+
+    impl Guard {
+        /// true if another instance asked us to show the window.
+        pub fn poll(&self) -> bool {
+            let Some(listener) = &self.0 else {
+                return false;
+            };
+            let mut asked = false;
+            while let Ok((stream, _)) = listener.accept() {
+                asked = true;
+                drop(stream);
+            }
+            asked
+        }
+    }
+
     pub enum Instance {
-        First(isize),
+        First(Guard),
         Already,
     }
-    pub fn acquire(_signal: bool) -> Instance {
-        Instance::First(0)
+
+    fn socket_path() -> PathBuf {
+        dirs::runtime_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("startup-manager.sock")
     }
-    pub fn poll(_handle: isize) -> bool {
-        false
+
+    pub fn acquire(signal: bool) -> Instance {
+        let path = socket_path();
+        if let Ok(mut stream) = UnixStream::connect(&path) {
+            if signal {
+                let _ = stream.write_all(b"show\n");
+            }
+            return Instance::Already;
+        }
+        let _ = std::fs::remove_file(&path);
+        match UnixListener::bind(&path) {
+            Ok(listener) => {
+                let _ = listener.set_nonblocking(true);
+                Instance::First(Guard(Some(listener)))
+            }
+            Err(_) => Instance::First(Guard(None)), // do not block startup
+        }
     }
 }
 
 // ───────────────────────────── Tray icon ─────────────────────────────
 
-fn make_icon() -> Icon {
+/// Set once a tray icon exists. If it never does (no tray host on the desktop, ...),
+/// "hide to tray" falls back to minimizing so the window can never get stranded.
+static TRAY_OK: AtomicBool = AtomicBool::new(false);
+
+fn icon_rgba() -> Vec<u8> {
     let size = 32u32;
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
     for y in 0..size {
@@ -486,7 +981,133 @@ fn make_icon() -> Icon {
             rgba.extend_from_slice(&px);
         }
     }
-    Icon::from_rgba(rgba, size, size).expect("valid icon")
+    rgba
+}
+
+// ── Windows: tray-icon crate, on the main/UI thread ──
+
+#[cfg(windows)]
+fn make_icon() -> Icon {
+    Icon::from_rgba(icon_rgba(), 32, 32).expect("valid icon")
+}
+
+#[cfg(windows)]
+fn build_tray() -> Option<TrayIcon> {
+    let menu = Menu::new();
+    let show = MenuItem::with_id(ID_SHOW, "Show window", true, None);
+    let quit = MenuItem::with_id(ID_QUIT, "Quit (stops all scripts)", true, None);
+    let _ = menu.append(&show);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&quit);
+
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_tooltip("Startup Manager")
+        .with_icon(make_icon())
+        .build()
+        .ok()?;
+    TRAY_OK.store(true, Ordering::SeqCst);
+    Some(tray)
+}
+
+// ── Linux: pure-Rust StatusNotifierItem (D-Bus) via `ksni`, no GTK / appindicator ──
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum TrayCmd {
+    Show,
+    Quit,
+}
+
+/// The tray runs on its own thread; its clicks are queued here and handled by the GUI tick.
+#[cfg(target_os = "linux")]
+static TRAY_CMDS: Mutex<VecDeque<TrayCmd>> = Mutex::new(VecDeque::new());
+
+#[cfg(target_os = "linux")]
+fn push_tray_cmd(cmd: TrayCmd) {
+    if let Ok(mut queue) = TRAY_CMDS.lock() {
+        queue.push_back(cmd);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxTray;
+
+#[cfg(target_os = "linux")]
+impl ksni::Tray for LinuxTray {
+    fn id(&self) -> String {
+        "startup-manager".into()
+    }
+
+    fn title(&self) -> String {
+        "Startup Manager".into()
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        // StatusNotifierItem wants ARGB32.
+        let data = icon_rgba()
+            .chunks_exact(4)
+            .flat_map(|p| [p[3], p[0], p[1], p[2]])
+            .collect();
+        vec![ksni::Icon {
+            width: 32,
+            height: 32,
+            data,
+        }]
+    }
+
+    /// Left click (not every desktop sends this; the menu always works).
+    fn activate(&mut self, _x: i32, _y: i32) {
+        push_tray_cmd(TrayCmd::Show);
+    }
+
+    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        use ksni::menu::StandardItem;
+        vec![
+            StandardItem {
+                label: "Show window".into(),
+                activate: Box::new(|_| push_tray_cmd(TrayCmd::Show)),
+                ..Default::default()
+            }
+            .into(),
+            ksni::MenuItem::Separator,
+            StandardItem {
+                label: "Quit (stops all scripts)".into(),
+                activate: Box::new(|_| push_tray_cmd(TrayCmd::Quit)),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
+}
+
+/// Registers the tray on a helper thread. Without a tray host on the session bus (e.g. GNOME
+/// without the AppIndicator extension, or a panel that is still starting at login) it keeps
+/// retrying every 5 seconds; until it succeeds, `TRAY_OK` stays false and the window is never hidden.
+#[cfg(target_os = "linux")]
+fn spawn_tray_thread() {
+    std::thread::spawn(|| {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        runtime.block_on(async {
+            use ksni::TrayMethods;
+            loop {
+                match LinuxTray.spawn().await {
+                    Ok(handle) => {
+                        TRAY_OK.store(true, Ordering::SeqCst);
+                        let _keep_alive = handle;
+                        std::future::pending::<()>().await;
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
+                }
+            }
+        });
+    });
 }
 
 // ───────────────────────────── Application ─────────────────────────────
@@ -508,26 +1129,43 @@ struct App {
     last_minute: Option<(i32, u32, u32, u32)>,
 
     window_id: Option<window::Id>,
-    hwnd: isize,
     notice: Option<(String, bool, Instant)>,
     entry_notice: Option<(u64, String, Instant)>,
-    instance_event: isize,
+    instance: single::Guard,
     icon_font: Font,
+    minimized_start: bool,
+    started: Instant,
+    startup_checked: bool,
 
-    // Tray + context menu
-    _tray: TrayIcon,
-    show_id: MenuId,
-    quit_id: MenuId,
+    // Integrated console / log viewer
+    consoles: HashMap<u64, SharedConsole>,
+    log_paths: HashMap<u64, PathBuf>,
+    show_output: bool,
+    log_view: Option<(u64, String)>,
+
+    // Settings dialog and the resizable divider
+    settings_open: bool,
+    win_w: f32,
+    dragging: bool,
+    cursor: Point,
+
+    // Windows: tray icon lives here, plus the native Cut/Copy/Paste popup.
+    #[cfg(windows)]
+    hwnd: isize,
+    #[cfg(windows)]
+    _tray: Option<TrayIcon>,
+    #[cfg(windows)]
     ctx_menu: Menu,
-    cut_id: MenuId,
-    copy_id: MenuId,
-    paste_id: MenuId,
+    // Linux: the field context menu is drawn in-app.
+    #[cfg(not(windows))]
+    field_menu: Option<(Field, Point)>,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
     GotWindowId(Option<window::Id>),
+    #[cfg(windows)]
     GotHwnd(isize),
     CloseRequested(window::Id),
     HideToTray,
@@ -537,6 +1175,18 @@ enum Message {
 
     Add,
     StopAll,
+    OpenSettings,
+    CloseSettings,
+    FontName(String),
+    FontStyle(ConsoleFontStyle),
+    FontSizeStep(f32),
+    ToggleOutput,
+    CopyOutput,
+    ClearOutput,
+    CursorMoved(Point),
+    DragStart,
+    DragEnd,
+    Resized(Size),
     View(u64),
     EditBtn(u64),
     AskDelete(u64),
@@ -561,10 +1211,22 @@ enum Message {
     Delay(String),
     Times(String),
     Day(usize, bool),
+    #[cfg(windows)]
     ShowConsole(bool),
 
     RightClick(Field),
+    #[cfg(windows)]
     ShowCtx,
+    #[cfg(not(windows))]
+    CtxClose,
+    #[cfg(not(windows))]
+    CtxCut,
+    #[cfg(not(windows))]
+    CtxCopy,
+    #[cfg(not(windows))]
+    CtxPaste,
+    #[cfg(not(windows))]
+    PasteInto(Field, Option<String>),
 
     Export,
     Exported(Result<Option<String>, String>),
@@ -573,58 +1235,60 @@ enum Message {
 }
 
 fn main() -> iced::Result {
+    #[cfg(target_os = "linux")]
+    prepare_linux_session();
+
     let minimized = std::env::args().any(|a| a == "--minimized");
 
     // Only one manager at a time: if one is running, wake it up and exit.
     // (A second instance started with --minimized, e.g. by autostart, stays silent.)
-    let instance_event = match single::acquire(!minimized) {
+    let instance = match single::acquire(!minimized) {
         single::Instance::Already => return Ok(()),
-        single::Instance::First(h) => h,
+        single::Instance::First(guard) => guard,
     };
 
-    iced::application("Script Manager", App::update, App::view)
+    #[cfg(target_os = "linux")]
+    spawn_tray_thread();
+
+    iced::application("Startup Manager", App::update, App::view)
         .subscription(App::subscription)
         .theme(|_| Theme::Dark)
         .window(window::Settings {
             size: Size::new(1000.0, 660.0),
+            min_size: Some(Size::new(MIN_WINDOW.0, MIN_WINDOW.1)),
             exit_on_close_request: false, // close button -> hide to tray
             visible: !minimized,
+            icon: window::icon::from_rgba(icon_rgba(), 32, 32).ok(),
             ..Default::default()
         })
-        .run_with(move || App::new(minimized, instance_event))
+        .run_with(move || App::new(minimized, instance))
 }
 
 impl App {
-    fn new(_minimized: bool, instance_event: isize) -> (Self, Task<Message>) {
+    fn new(minimized: bool, instance: single::Guard) -> (Self, Task<Message>) {
         let dir = data_dir();
         let log_dir = dir.join("logs");
         let _ = fs::create_dir_all(&log_dir);
         let config_path = dir.join("config.json");
         let config = load_config(&config_path);
+        // Re-register on every start: repairs the entry after the rename or after moving the exe.
+        if config.start_with_windows {
+            let _ = set_autostart(true);
+        }
 
-        // Tray icon + menu (must be created on the main/UI thread).
-        let menu = Menu::new();
-        let show_item = MenuItem::new("Show window", true, None);
-        let quit_item = MenuItem::new("Quit (stops all scripts)", true, None);
-        let _ = menu.append(&show_item);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&quit_item);
-        let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .with_tooltip("Script Manager")
-            .with_icon(make_icon())
-            .build()
-            .expect("failed to create tray icon");
+        // Windows: tray icon + menu on the main/UI thread (Linux: see spawn_tray_thread).
+        #[cfg(windows)]
+        let tray = build_tray();
 
-        // Right-click context menu for text fields: Cut / Copy / Paste only.
-        let ctx_menu = Menu::new();
-        let cut_item = MenuItem::new("Cut", true, None);
-        let copy_item = MenuItem::new("Copy", true, None);
-        let paste_item = MenuItem::new("Paste", true, None);
-        let _ = ctx_menu.append(&cut_item);
-        let _ = ctx_menu.append(&copy_item);
-        let _ = ctx_menu.append(&paste_item);
+        // Windows: native right-click popup for text fields (Cut / Copy / Paste only).
+        #[cfg(windows)]
+        let ctx_menu = {
+            let menu = Menu::new();
+            for (id, label) in [(ID_CUT, "Cut"), (ID_COPY, "Copy"), (ID_PASTE, "Paste")] {
+                let _ = menu.append(&MenuItem::with_id(id, label, true, None));
+            }
+            menu
+        };
 
         let now = Instant::now();
         let pending = config
@@ -634,12 +1298,7 @@ impl App {
             .map(|s| (s.id, now + Duration::from_secs(s.start_delay_secs)))
             .collect();
 
-        // Win11 ships "Segoe Fluent Icons"; Win10 ships "Segoe MDL2 Assets".
-        let icon_font = if is_windows_11() {
-            Font::with_name("Segoe Fluent Icons")
-        } else {
-            Font::with_name("Segoe MDL2 Assets")
-        };
+        let icon_font = pick_icon_font();
 
         let mut app = Self {
             selected: config.scripts.first().map(|s| s.id),
@@ -655,18 +1314,29 @@ impl App {
             status: HashMap::new(),
             last_minute: None,
             window_id: None,
-            hwnd: 0,
             notice: None,
             entry_notice: None,
-            instance_event,
+            instance,
             icon_font,
+            minimized_start: minimized,
+            started: Instant::now(),
+            startup_checked: false,
+            #[cfg(windows)]
+            hwnd: 0,
+            #[cfg(windows)]
             _tray: tray,
-            show_id: show_item.id().clone(),
-            quit_id: quit_item.id().clone(),
+            #[cfg(windows)]
             ctx_menu,
-            cut_id: cut_item.id().clone(),
-            copy_id: copy_item.id().clone(),
-            paste_id: paste_item.id().clone(),
+            consoles: HashMap::new(),
+            log_paths: HashMap::new(),
+            show_output: false,
+            log_view: None,
+            settings_open: false,
+            win_w: 1000.0,
+            dragging: false,
+            cursor: Point::ORIGIN,
+            #[cfg(not(windows))]
+            field_menu: None,
         };
         app.refresh_exe();
 
@@ -736,6 +1406,9 @@ impl App {
     }
 
     fn apply_nav(&mut self, nav: Nav) {
+        if matches!(nav, Nav::Edit(_) | Nav::Add) {
+            self.show_output = false;
+        }
         match nav {
             Nav::View(id) => self.selected = Some(id),
             Nav::Edit(id) => {
@@ -787,25 +1460,121 @@ impl App {
             return;
         };
         let stamp = Local::now().format("%H:%M:%S");
-        match launch(script, &self.log_dir) {
+        let piped = uses_pipes(script);
+        let console = self.consoles.entry(id).or_default().clone();
+        match launch(script, &self.log_dir, &console) {
             Ok(child) => {
+                if piped {
+                    self.log_paths.insert(id, log_file_path(script, &self.log_dir));
+                }
                 self.status
                     .insert(id, format!("Started {stamp} (PID {})", child.id()));
                 self.running.insert(id, child);
             }
             Err(e) => {
+                let line = format!("\n=== Failed to start at {stamp}: {e} ===\n");
+                push_console(&console, &line);
+                if piped {
+                    append_log(&log_file_path(script, &self.log_dir), &line);
+                }
                 self.status.insert(id, format!("Failed to start {stamp}: {e}"));
             }
         }
+        self.log_view = None;
     }
 
     fn kill_script(&mut self, id: u64) {
         if let Some(mut child) = self.running.remove(&id) {
             kill_tree(&mut child);
-            self.status
-                .insert(id, format!("Killed {}", Local::now().format("%H:%M:%S")));
+            let stamp = Local::now().format("%H:%M:%S");
+            self.status.insert(id, format!("Killed {stamp}"));
+            self.finish_output(id, &format!("Killed by user at {stamp}"));
         }
         self.pending.remove(&id);
+    }
+
+    /// Writes the closing line of a run into the console and the log file.
+    fn finish_output(&mut self, id: u64, msg: &str) {
+        if let Some(path) = self.log_paths.remove(&id) {
+            let line = format!("\n=== {msg} ===\n");
+            append_log(&path, &line);
+            if let Some(c) = self.consoles.get(&id) {
+                push_console(c, &line);
+            }
+        }
+        if matches!(&self.log_view, Some((lid, _)) if *lid == id) {
+            self.log_view = None; // reload from disk
+        }
+    }
+
+    /// Loads the saved log of the selected entry when the output view needs it.
+    fn ensure_log(&mut self) {
+        if !self.show_output || self.draft.is_some() {
+            return;
+        }
+        let Some(id) = self.selected else {
+            return;
+        };
+        if self.running.contains_key(&id) {
+            return;
+        }
+        if matches!(&self.log_view, Some((lid, _)) if *lid == id) {
+            return;
+        }
+        let text = find_log(&self.log_dir, id)
+            .map(|p| read_log_tail(&p, LOG_TAIL))
+            .unwrap_or_default();
+        self.log_view = Some((id, text));
+    }
+
+    /// Text currently shown in the output view (for Copy).
+    fn output_text(&self) -> String {
+        let Some(id) = self.selected else {
+            return String::new();
+        };
+        if self.running.contains_key(&id) {
+            self.consoles
+                .get(&id)
+                .and_then(|c| c.lock().ok().map(|b| (*b).clone()))
+                .unwrap_or_default()
+                .trim_start()
+                .to_string()
+        } else {
+            self.log_view
+                .as_ref()
+                .filter(|(lid, _)| *lid == id)
+                .map(|(_, t)| t.trim_start().to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    fn clamp_left(&self, width: f32) -> f32 {
+        let max_left = (self.win_w - 2.0 * PAD - DIVIDER_W - MIN_RIGHT).max(MIN_LEFT);
+        width.clamp(MIN_LEFT, max_left)
+    }
+
+    fn console_font(&self) -> Font {
+        let st = &self.config.settings;
+        let name = st.console_font.trim();
+        let family = if name.is_empty() {
+            iced::font::Family::Monospace
+        } else {
+            iced::font::Family::Name(intern(name))
+        };
+        Font {
+            family,
+            weight: if st.console_font_style.is_bold() {
+                iced::font::Weight::Bold
+            } else {
+                iced::font::Weight::Normal
+            },
+            style: if st.console_font_style.is_italic() {
+                iced::font::Style::Italic
+            } else {
+                iced::font::Style::Normal
+            },
+            ..Font::DEFAULT
+        }
     }
 
     fn kill_all(&mut self) {
@@ -817,8 +1586,32 @@ impl App {
 
     fn hide_window(&self) -> Task<Message> {
         match self.window_id {
-            Some(id) => window::change_mode(id, window::Mode::Hidden),
+            Some(id) if TRAY_OK.load(Ordering::SeqCst) => {
+                window::change_mode(id, window::Mode::Hidden)
+            }
+            // No working tray icon: hiding would strand the window, so minimize instead.
+            Some(id) => window::minimize(id, true),
             None => Task::none(),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn field_value(&self, f: Field) -> String {
+        if let Field::FontName = f {
+            return self.config.settings.console_font.clone();
+        }
+        let Some(d) = &self.draft else {
+            return String::new();
+        };
+        let s = &d.script;
+        match f {
+            Field::Name => s.name.clone(),
+            Field::Command => s.command.clone(),
+            Field::Args => s.args.clone(),
+            Field::WorkDir => s.working_dir.clone(),
+            Field::Delay => s.start_delay_secs.to_string(),
+            Field::Times => s.times.clone(),
+            Field::FontName => String::new(),
         }
     }
 
@@ -836,24 +1629,30 @@ impl App {
     // ───────── update ─────────
 
     fn update(&mut self, message: Message) -> Task<Message> {
-        let is_tick = matches!(message, Message::Tick);
+        let is_tick = matches!(
+            message,
+            Message::Tick | Message::CursorMoved(_) | Message::DragEnd | Message::Resized(_)
+        );
         let mut task = Task::none();
 
         match message {
             Message::Tick => task = self.on_tick(),
             Message::GotWindowId(id) => {
                 self.window_id = id;
-                if let Some(id) = id {
-                    task = window::run_with_handle(id, |handle| match handle.as_raw() {
-                        raw_window_handle::RawWindowHandle::Win32(h) => h.hwnd.get(),
-                        _ => 0isize,
-                    })
-                    .map(Message::GotHwnd);
+                #[cfg(windows)]
+                {
+                    if let Some(id) = id {
+                        task = window::run_with_handle(id, |handle| match handle.as_raw() {
+                            raw_window_handle::RawWindowHandle::Win32(h) => h.hwnd.get(),
+                            _ => 0isize,
+                        })
+                        .map(Message::GotHwnd);
+                    }
                 }
             }
+            #[cfg(windows)]
             Message::GotHwnd(h) => {
                 self.hwnd = h;
-                #[cfg(windows)]
                 if h != 0 {
                     // Lets the popup menu deliver its click events for this window.
                     unsafe {
@@ -877,6 +1676,32 @@ impl App {
 
             // ── navigation / entries ──
             Message::Add => self.request_nav(Nav::Add),
+            Message::OpenSettings => self.settings_open = true,
+            Message::CloseSettings => self.settings_open = false,
+            Message::FontName(v) => {
+                self.config.settings.console_font = v;
+                self.save();
+            }
+            Message::FontStyle(st) => {
+                self.config.settings.console_font_style = st;
+                self.save();
+            }
+            Message::FontSizeStep(d) => {
+                let size = self.config.settings.console_font_size;
+                self.config.settings.console_font_size = (size + d).clamp(8.0, 32.0);
+                self.save();
+            }
+            Message::ToggleOutput => self.show_output = !self.show_output,
+            Message::CopyOutput => task = iced::clipboard::write(self.output_text()),
+            Message::ClearOutput => {
+                if let Some(id) = self.selected {
+                    if let Some(c) = self.consoles.get(&id) {
+                        if let Ok(mut buf) = c.lock() {
+                            buf.clear();
+                        }
+                    }
+                }
+            }
             Message::StopAll => {
                 let n = self.running.len();
                 self.pending.clear();
@@ -975,23 +1800,77 @@ impl App {
             }
             Message::Times(v) => self.edit_draft(|s| s.times = v),
             Message::Day(i, v) => self.edit_draft(|s| s.days[i] = v),
+            #[cfg(windows)]
             Message::ShowConsole(v) => self.edit_draft(|s| s.show_console = v),
 
             // ── context menu ──
+            #[cfg(windows)]
             Message::RightClick(f) => {
-                // Focus the field and select its content, then show the menu.
+                // Focus the field and select its content, then show the native popup.
                 let id = field_id(f);
                 task = text_input::focus(id.clone())
                     .chain(text_input::select_all(id))
                     .chain(Task::done(Message::ShowCtx));
             }
+            #[cfg(windows)]
             Message::ShowCtx => {
-                #[cfg(windows)]
                 if self.hwnd != 0 {
                     // Blocks until the popup closes; the click arrives as a MenuEvent.
                     unsafe {
                         self.ctx_menu.show_context_menu_for_hwnd(self.hwnd, None);
                     }
+                }
+            }
+
+            // Linux: in-app popup. Like on Windows, it acts on the whole field.
+            Message::CursorMoved(p) => {
+                self.cursor = p;
+                if self.dragging {
+                    self.config.left_width = self.clamp_left(p.x - PAD);
+                }
+            }
+            Message::DragStart => self.dragging = true,
+            Message::DragEnd => {
+                if self.dragging {
+                    self.dragging = false;
+                    self.save();
+                }
+            }
+            Message::Resized(size) => {
+                if size.width > 0.0 {
+                    self.win_w = size.width;
+                }
+            }
+            #[cfg(not(windows))]
+            Message::RightClick(f) => self.field_menu = Some((f, self.cursor)),
+            #[cfg(not(windows))]
+            Message::CtxClose => self.field_menu = None,
+            #[cfg(not(windows))]
+            Message::CtxCopy => {
+                if let Some((f, _)) = self.field_menu.take() {
+                    task = iced::clipboard::write(self.field_value(f));
+                }
+            }
+            #[cfg(not(windows))]
+            Message::CtxCut => {
+                if let Some((f, _)) = self.field_menu.take() {
+                    let value = self.field_value(f);
+                    task = Task::batch([
+                        iced::clipboard::write(value),
+                        self.update(field_message(f, String::new())),
+                    ]);
+                }
+            }
+            #[cfg(not(windows))]
+            Message::CtxPaste => {
+                if let Some((f, _)) = self.field_menu.take() {
+                    task = iced::clipboard::read().map(move |t| Message::PasteInto(f, t));
+                }
+            }
+            #[cfg(not(windows))]
+            Message::PasteInto(f, pasted) => {
+                if let Some(t) = pasted {
+                    task = self.update(field_message(f, t.replace(['\r', '\n'], "")));
                 }
             }
 
@@ -1005,7 +1884,7 @@ impl App {
                 match serde_json::to_string_pretty(&payload) {
                     Ok(json) => {
                         let name = format!(
-                            "Script-Manager_{}.json",
+                            "Startup-Manager_{}.json",
                             Local::now().format("%Y_%m_%d_%H_%M_%S")
                         );
                         task = Task::perform(export_dialog(name, json), Message::Exported);
@@ -1039,6 +1918,7 @@ impl App {
         if !is_tick {
             self.refresh_exe();
         }
+        self.ensure_log();
         task
     }
 
@@ -1059,33 +1939,59 @@ impl App {
         }
 
         // Another instance was launched: bring this window to the front.
-        if single::poll(self.instance_event) {
+        if self.instance.poll() {
             task = Task::batch([task, self.show_window()]);
         }
 
-        // 1. Tray + context-menu events.
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == self.show_id {
+        // Started hidden (autostart) but no tray icon appeared: show the window.
+        if !self.startup_checked && self.started.elapsed() > Duration::from_secs(5) {
+            self.startup_checked = true;
+            if self.minimized_start && !TRAY_OK.load(Ordering::SeqCst) {
                 task = Task::batch([task, self.show_window()]);
-            } else if ev.id == self.quit_id {
-                self.kill_all();
-                return iced::exit();
-            } else if ev.id == self.cut_id {
-                send_ctrl_combo(b'X' as u16);
-            } else if ev.id == self.copy_id {
-                send_ctrl_combo(b'C' as u16);
-            } else if ev.id == self.paste_id {
-                send_ctrl_combo(b'V' as u16);
             }
         }
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = ev
-            {
-                task = Task::batch([task, self.show_window()]);
+
+        // 1. Tray + context-menu events.
+        #[cfg(windows)]
+        {
+            while let Ok(ev) = MenuEvent::receiver().try_recv() {
+                match ev.id.0.as_str() {
+                    ID_SHOW => task = Task::batch([task, self.show_window()]),
+                    ID_QUIT => {
+                        self.kill_all();
+                        return iced::exit();
+                    }
+                    ID_CUT => send_ctrl_combo(b'X' as u16),
+                    ID_COPY => send_ctrl_combo(b'C' as u16),
+                    ID_PASTE => send_ctrl_combo(b'V' as u16),
+                    _ => {}
+                }
+            }
+            while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = ev
+                {
+                    task = Task::batch([task, self.show_window()]);
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let cmds: Vec<TrayCmd> = match TRAY_CMDS.lock() {
+                Ok(mut queue) => queue.drain(..).collect(),
+                Err(_) => Vec::new(),
+            };
+            for cmd in cmds {
+                match cmd {
+                    TrayCmd::Show => task = Task::batch([task, self.show_window()]),
+                    TrayCmd::Quit => {
+                        self.kill_all();
+                        return iced::exit();
+                    }
+                }
             }
         }
 
@@ -1101,6 +2007,7 @@ impl App {
         }
         for (id, msg) in finished {
             self.running.remove(&id);
+            self.finish_output(id, &msg);
             self.status.insert(id, msg);
         }
 
@@ -1141,34 +2048,68 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([
+        let mut subs = vec![
             iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick),
             window::close_requests().map(Message::CloseRequested),
-        ])
+        ];
+        // Cursor position (divider drag, Linux context menu) and left-button release.
+        subs.push(iced::event::listen_with(|event, _status, _id| match event {
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                Some(Message::CursorMoved(position))
+            }
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+                Some(Message::DragEnd)
+            }
+            _ => None,
+        }));
+        subs.push(window::resize_events().map(|(_id, size)| Message::Resized(size)));
+        Subscription::batch(subs)
     }
 
     // ───────── view ─────────
 
-    fn glyph<'a>(&self, code: char) -> iced::widget::Text<'a> {
-        text(code.to_string()).font(self.icon_font)
+    fn glyph<'a>(&self, glyph: Glyph) -> iced::widget::Text<'a> {
+        #[cfg(windows)]
+        let ch = match glyph {
+            Glyph::Edit => '\u{E70F}',
+            Glyph::View => '\u{E7B3}',
+            Glyph::Clock => '\u{E916}',
+            Glyph::Settings => '\u{E713}',
+        };
+        #[cfg(not(windows))]
+        let ch = match glyph {
+            Glyph::Edit => '✎',
+            Glyph::View => '◉',
+            Glyph::Clock => '◷',
+            Glyph::Settings => '⚙',
+        };
+        text(ch.to_string()).font(self.icon_font)
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let top = row![
-            text("Script Manager").size(24),
-            horizontal_space(),
-            button("Stop all")
-                .style(button::danger)
-                .on_press_maybe((!self.running.is_empty() || !self.pending.is_empty()).then_some(Message::StopAll)),
-            button("Import").on_press(Message::Import),
-            button("Export").on_press(Message::Export),
-            button("Hide to tray").on_press(Message::HideToTray),
-            button("Quit").style(button::danger).on_press(Message::Quit),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        let narrow = self.win_w < 780.0;
 
-        // Global notices live in this row, so showing one never shifts the layout.
+        // ── header: title, [+] [settings], notices, action buttons ──
+        let add_btn = tooltip(
+            button(text("+").size(18))
+                .padding([2, 12])
+                .on_press(Message::Add),
+            tip("Add a new entry"),
+            tooltip::Position::Bottom,
+        );
+        let settings_btn = tooltip(
+            button(self.glyph(Glyph::Settings))
+                .padding([5, 10])
+                .style(button::secondary)
+                .on_press(Message::OpenSettings),
+            tip("Settings"),
+            tooltip::Position::Bottom,
+        );
+        let title_group = row![text(APP_TITLE).size(24), add_btn, settings_btn]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+        // Global notices live in the header, so showing one never shifts the layout.
         let notice_el: Element<Message> = match &self.notice {
             Some((msg, is_err, _)) => container(
                 text(msg.as_str())
@@ -1184,15 +2125,35 @@ impl App {
             None => horizontal_space().into(),
         };
 
-        let second = row![
-            button("+ Add script").on_press(Message::Add),
-            notice_el,
-            checkbox("Start with Windows", self.config.start_with_windows)
-                .on_toggle(Message::ToggleAutostart),
+        let actions = row![
+            button("Stop all")
+                .style(button::danger)
+                .on_press_maybe(
+                    (!self.running.is_empty() || !self.pending.is_empty())
+                        .then_some(Message::StopAll)
+                ),
+            button("Import").on_press(Message::Import),
+            button("Export").on_press(Message::Export),
+            button("Hide to tray").on_press(Message::HideToTray),
+            button("Quit").style(button::danger).on_press(Message::Quit),
         ]
-        .align_y(Alignment::Center);
+        .spacing(8);
 
-        // Left: list of entries.
+        // Narrow windows: the action buttons move to their own row.
+        let header: Element<Message> = if narrow {
+            column![
+                row![title_group, notice_el].align_y(Alignment::Center),
+                row![horizontal_space(), actions],
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            row![title_group, notice_el, actions]
+                .align_y(Alignment::Center)
+                .into()
+        };
+
+        // ── left: list of entries ──
         let mut list = column![].spacing(8);
         if let Some(d) = &self.draft {
             if d.is_new {
@@ -1212,33 +2173,284 @@ impl App {
         };
         let left = scrollable(container(list).padding(scroll_pad))
             .height(Length::Fill)
-            .width(Length::FillPortion(5));
+            .width(Length::Fixed(self.clamp_left(self.config.left_width)));
 
-        // Right: editor (draft) or read-only details.
-        let right_content: Element<Message> = match (&self.draft, self.shown_script()) {
-            (Some(d), _) => self.editor(&d.script, true),
-            (None, Some(s)) => self.editor(s, false),
-            _ => text("Select an entry, or press “+ Add script”.").into(),
+        // ── right: details / editor / console / saved log ──
+        let editing = self.draft.is_some();
+        let shown = self.shown_script();
+        let output_mode = self.show_output && !editing && shown.is_some();
+
+        let right_inner: Element<Message> = match shown {
+            None => text("Select an entry, or press the + button.").into(),
+            Some(s) => {
+                let running = self.running.contains_key(&s.id);
+                let title = if editing {
+                    if self.draft.as_ref().is_some_and(|d| d.is_new) {
+                        "New script"
+                    } else {
+                        "Edit script"
+                    }
+                } else if output_mode {
+                    if running {
+                        "Console"
+                    } else {
+                        "Saved log"
+                    }
+                } else {
+                    "Script details (read-only)"
+                };
+                let toggle: Element<Message> = if editing {
+                    horizontal_space().into()
+                } else {
+                    button(if output_mode {
+                        "Show details"
+                    } else if running {
+                        "Show console"
+                    } else {
+                        "Show logs"
+                    })
+                    .style(button::secondary)
+                    .padding([3, 10])
+                    .on_press(Message::ToggleOutput)
+                    .into()
+                };
+                let panel_header = row![text(title).size(20), horizontal_space(), toggle]
+                    .align_y(Alignment::Center);
+                let body: Element<Message> = if output_mode {
+                    self.output_view(s)
+                } else {
+                    scrollable(
+                        container(self.editor(s, editing))
+                            .padding(scroll_pad)
+                            .width(Length::Fill),
+                    )
+                    .height(Length::Fill)
+                    .into()
+                };
+                column![panel_header, body]
+                    .spacing(8)
+                    .height(Length::Fill)
+                    .into()
+            }
         };
-        let right = container(scrollable(
-            container(right_content).padding(scroll_pad).width(Length::Fill),
-        ))
-        .padding(10)
-        .width(Length::FillPortion(6))
-        .height(Length::Fill)
-        .style(container::bordered_box);
+        let right = container(right_inner)
+            .padding(10)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(container::bordered_box);
 
-        let page = column![top, second, row![left, right].spacing(14).height(Length::Fill)]
-            .spacing(10)
-            .padding(14);
+        let body = row![left, self.divider(), right].height(Length::Fill);
+        let page = column![header, body].spacing(10).padding(PAD);
 
+        // ── dialogs / popups on top ──
+        let mut layered: Element<Message> = page.into();
         if self.prompt.is_some() {
-            stack![page, self.prompt_view()].into()
+            layered = stack![layered, self.prompt_view()].into();
         } else if self.confirm_delete.is_some() {
-            stack![page, self.delete_view()].into()
-        } else {
-            page.into()
+            layered = stack![layered, self.delete_view()].into();
+        } else if self.settings_open {
+            layered = stack![layered, self.settings_view()].into();
         }
+        #[cfg(not(windows))]
+        {
+            if let Some((_, pos)) = self.field_menu {
+                layered = stack![layered, field_menu_view(pos)].into();
+            }
+        }
+        layered
+    }
+
+    /// Draggable bar between the entry list and the details panel.
+    fn divider(&self) -> Element<'_, Message> {
+        let active = self.dragging;
+        let bar = container(horizontal_space())
+            .width(4)
+            .height(Length::Fill)
+            .style(move |_t: &Theme| container::Style {
+                background: Some(Background::Color(if active {
+                    Color::from_rgb(0.30, 0.50, 0.95)
+                } else {
+                    Color::from_rgb(0.32, 0.32, 0.36)
+                })),
+                border: Border {
+                    radius: 2.0.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            });
+        mouse_area(
+            container(bar)
+                .center_x(Length::Fixed(DIVIDER_W))
+                .height(Length::Fill),
+        )
+        .on_press(Message::DragStart)
+        .interaction(iced::mouse::Interaction::ResizingHorizontally)
+        .into()
+    }
+
+    /// Live console (running) or saved log (stopped) of the entry.
+    fn output_view<'a>(&'a self, s: &'a Script) -> Element<'a, Message> {
+        let running = self.running.contains_key(&s.id);
+        let mut can_clear = false;
+
+        let (caption, content): (&str, String) = if running {
+            if self.log_paths.contains_key(&s.id) {
+                can_clear = true;
+                let live = self
+                    .consoles
+                    .get(&s.id)
+                    .and_then(|c| c.lock().ok().map(|b| (*b).clone()))
+                    .unwrap_or_default();
+                (
+                    "Live output (stdout + stderr). The full output is also written to the log file.",
+                    live,
+                )
+            } else {
+                (
+                    "This entry runs in its own console window, so its output is not captured here.",
+                    String::new(),
+                )
+            }
+        } else {
+            let saved = match &self.log_view {
+                Some((id, text)) if *id == s.id => text.clone(),
+                _ => String::new(),
+            };
+            ("Saved log (most recent output of the log file).", saved)
+        };
+
+        let shown = if content.trim().is_empty() {
+            String::from("(no output yet)")
+        } else {
+            tail_lines(content.trim_start(), VIEW_LINES)
+        };
+
+        let mut toolbar = row![
+            text(caption).size(12).color(GRAY),
+            horizontal_space(),
+            button("Copy")
+                .style(button::secondary)
+                .padding([2, 8])
+                .on_press(Message::CopyOutput),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if can_clear {
+            toolbar = toolbar.push(
+                button("Clear")
+                    .style(button::secondary)
+                    .padding([2, 8])
+                    .on_press(Message::ClearOutput),
+            );
+        }
+
+        let st = &self.config.settings;
+        let screen = container(
+            scrollable(
+                container(
+                    text(shown)
+                        .font(self.console_font())
+                        .size(st.console_font_size),
+                )
+                .padding(8)
+                .width(Length::Fill),
+            )
+            .anchor_bottom()
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_t: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.07, 0.07, 0.08))),
+            text_color: Some(Color::from_rgb(0.86, 0.86, 0.86)),
+            border: Border {
+                color: Color::from_rgb(0.25, 0.25, 0.28),
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            ..container::Style::default()
+        });
+
+        column![toolbar, screen]
+            .spacing(6)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn settings_view(&self) -> Element<'_, Message> {
+        let st = &self.config.settings;
+
+        let size_row = row![
+            button("−")
+                .padding([2, 12])
+                .on_press_maybe((st.console_font_size > 8.0).then_some(Message::FontSizeStep(-1.0))),
+            text(format!("{:.0} pt", st.console_font_size)).width(60),
+            button("+")
+                .padding([2, 12])
+                .on_press_maybe((st.console_font_size < 32.0).then_some(Message::FontSizeStep(1.0))),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let preview = container(
+            text("The quick brown fox 0123456789 {}[]")
+                .font(self.console_font())
+                .size(st.console_font_size),
+        )
+        .padding(8)
+        .width(Length::Fill)
+        .style(|_t: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.07, 0.07, 0.08))),
+            text_color: Some(Color::from_rgb(0.86, 0.86, 0.86)),
+            border: Border {
+                color: Color::from_rgb(0.25, 0.25, 0.28),
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            ..container::Style::default()
+        });
+
+        let content = column![
+            text("Settings").size(22),
+            checkbox(AUTOSTART_LABEL, self.config.start_with_windows)
+                .on_toggle(Message::ToggleAutostart),
+            text("Console and log viewer font").size(16),
+            field(
+                "Font name",
+                tinput(
+                    Field::FontName,
+                    "Default monospace font",
+                    &st.console_font,
+                    true,
+                    Message::FontName
+                )
+            ),
+            text("Leave empty for the system monospace font. An uninstalled font falls back to it.")
+                .size(12)
+                .color(GRAY),
+            field(
+                "Type",
+                pick_list(FONT_STYLES, Some(st.console_font_style), Message::FontStyle)
+            ),
+            field("Size", size_row),
+            preview,
+            row![
+                horizontal_space(),
+                button("Close").on_press(Message::CloseSettings)
+            ],
+        ]
+        .spacing(12);
+
+        let dialog = container(scrollable(container(content).padding(Padding {
+            right: 12.0,
+            ..Padding::ZERO
+        })))
+        .padding(20)
+        .width(500)
+        .style(container::rounded_box);
+
+        modal(dialog.into())
     }
 
     fn prompt_view(&self) -> Element<'_, Message> {
@@ -1327,9 +2539,9 @@ impl App {
         let border_w = if editing || viewing { 2.5 } else { 1.0 };
 
         let marker: Element<Message> = if editing {
-            self.glyph(ICON_EDIT).into()
+            self.glyph(Glyph::Edit).into()
         } else if viewing {
-            self.glyph(ICON_VIEW).into()
+            self.glyph(Glyph::View).into()
         } else {
             text("").into()
         };
@@ -1340,7 +2552,7 @@ impl App {
             text("● Running").color(GREEN).into()
         } else if let Some(t) = self.pending.get(&s.id) {
             let left = t.saturating_duration_since(Instant::now()).as_secs();
-            row![self.glyph(ICON_CLOCK), text(format!(" starts in {left}s"))].into()
+            row![self.glyph(Glyph::Clock), text(format!(" starts in {left}s"))].into()
         } else {
             text("○ Stopped").color(GRAY).into()
         };
@@ -1359,6 +2571,21 @@ impl App {
             Message::AskDelete(s.id)
         };
 
+        // One button: Start when stopped, Kill when running.
+        let action: Element<Message> = if running {
+            button("Kill")
+                .style(button::danger)
+                .width(64)
+                .on_press(Message::Kill(s.id))
+                .into()
+        } else {
+            button("Start")
+                .style(button::success)
+                .width(64)
+                .on_press_maybe((!unsaved).then_some(Message::Start(s.id)))
+                .into()
+        };
+
         let content = column![
             row![
                 container(marker).width(26),
@@ -1375,12 +2602,7 @@ impl App {
             .align_y(Alignment::Center),
             text(status).size(12).color(GRAY),
             row![
-                button("Start")
-                    .style(button::success)
-                    .on_press_maybe((!running && !unsaved).then_some(Message::Start(s.id))),
-                button("Kill")
-                    .style(button::danger)
-                    .on_press_maybe(running.then_some(Message::Kill(s.id))),
+                action,
                 button("Edit")
                     .style(button::secondary)
                     .on_press_maybe((!editing).then_some(Message::EditBtn(s.id))),
@@ -1414,16 +2636,6 @@ impl App {
     }
 
     fn editor<'a>(&'a self, s: &'a Script, editable: bool) -> Element<'a, Message> {
-        let title = if editable {
-            if self.draft.as_ref().is_some_and(|d| d.is_new) {
-                "New script"
-            } else {
-                "Edit script"
-            }
-        } else {
-            "Script details (read-only)"
-        };
-
         // Name (+ Save / Discard while editing)
         let name_input = tinput(Field::Name, "My nightly job", &s.name, editable, Message::Name);
         let name_row: Element<Message> = if editable {
@@ -1460,7 +2672,7 @@ impl App {
         };
 
         let workdir_row: Element<Message> = {
-            let input = tinput(Field::WorkDir, r"C:\scripts", &s.working_dir, editable, Message::WorkDir);
+            let input = tinput(Field::WorkDir, PH_DIR, &s.working_dir, editable, Message::WorkDir);
             if editable {
                 row![input, button("Browse…").on_press(Message::BrowseDir)]
                     .spacing(6)
@@ -1486,14 +2698,27 @@ impl App {
             "Comma separated, 24h local time, e.g. 08:30, 17:00"
         };
 
+        // Windows can give a script its own console window; Linux always logs to a file.
+        #[cfg(windows)]
+        let console_opt: Element<Message> = checkbox(
+            "Open in its own console window (otherwise output appears in the built-in console)",
+            s.show_console,
+        )
+        .on_toggle_maybe(editable.then_some(Message::ShowConsole))
+        .into();
+        #[cfg(not(windows))]
+        let console_opt: Element<Message> =
+            text("Output appears in the built-in console and is saved to the log file below.")
+                .size(12)
+                .into();
+
         column![
-            text(title).size(20),
             field("Name", name_row),
             field_el(
                 cmd_label,
                 tinput(
                     Field::Command,
-                    "py   |   pwsh   |   cmd   |   node",
+                    PH_COMMAND,
                     &s.command,
                     editable,
                     Message::Command
@@ -1503,18 +2728,14 @@ impl App {
                 "Arguments",
                 tinput(
                     Field::Args,
-                    r#"-u "C:\scripts\job.py" --verbose"#,
+                    PH_ARGS,
                     &s.args,
                     editable,
                     Message::Args
                 )
             ),
             field("Start in (working directory)", workdir_row),
-            checkbox(
-                "Show console window (otherwise hidden, output → log file)",
-                s.show_console
-            )
-            .on_toggle_maybe(editable.then_some(Message::ShowConsole)),
+            console_opt,
             text("Triggers").size(20),
             checkbox("Launch when the manager starts", s.run_at_start)
                 .on_toggle_maybe(editable.then_some(Message::RunAtStart)),
@@ -1591,4 +2812,66 @@ fn modal<'a>(dialog: Element<'a, Message>) -> Element<'a, Message> {
             }),
     )
     .into()
+}
+
+/// Linux: maps a field + new value to the message that edits it.
+#[cfg(not(windows))]
+fn field_message(f: Field, v: String) -> Message {
+    match f {
+        Field::Name => Message::Name(v),
+        Field::Command => Message::Command(v),
+        Field::Args => Message::Args(v),
+        Field::WorkDir => Message::WorkDir(v),
+        Field::Delay => Message::Delay(v),
+        Field::Times => Message::Times(v),
+        Field::FontName => Message::FontName(v),
+    }
+}
+
+/// Linux: the Cut / Copy / Paste popup, drawn at the cursor position.
+#[cfg(not(windows))]
+fn field_menu_view<'a>(pos: Point) -> Element<'a, Message> {
+    let menu = container(
+        column![
+            button("Cut")
+                .style(button::secondary)
+                .width(110)
+                .on_press(Message::CtxCut),
+            button("Copy")
+                .style(button::secondary)
+                .width(110)
+                .on_press(Message::CtxCopy),
+            button("Paste")
+                .style(button::secondary)
+                .width(110)
+                .on_press(Message::CtxPaste),
+        ]
+        .spacing(2),
+    )
+    .padding(4)
+    .style(container::bordered_box);
+
+    // Full-window layer: clicking anywhere outside the menu closes it.
+    opaque(
+        mouse_area(
+            container(menu)
+                .padding(Padding {
+                    top: pos.y,
+                    left: pos.x,
+                    ..Padding::ZERO
+                })
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::CtxClose)
+        .on_right_press(Message::CtxClose),
+    )
+    .into()
+}
+
+fn tip<'a>(label: &'a str) -> Element<'a, Message> {
+    container(text(label).size(13))
+        .padding(6)
+        .style(container::rounded_box)
+        .into()
 }
