@@ -1,20 +1,25 @@
 [package]
-name = "script-manager"
-version = "0.3.0"
+name = "startup-manager"
+version = "0.6.0"
 edition = "2021"
+
+# Pure Rust on Linux: no GTK, no appindicator, no pkg-config, no -dev packages.
+# (GPU/window libraries such as libvulkan, libxkbcommon or libwayland are loaded at
+# runtime by the desktop stack that is already installed.)
 
 [dependencies]
 iced = { version = "0.13", features = ["tokio"] }
-tray-icon = "0.19"
-raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
 dirs = "5"
-rfd = "0.15"
+shlex = "1"
 
 [target.'cfg(windows)'.dependencies]
+rfd = "0.15"
+tray-icon = "0.19"
 winreg = "0.52"
+raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -22,6 +27,15 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3"
+tokio = { version = "1", features = ["rt", "time", "net"] }
+# File dialogs through the XDG desktop portal (D-Bus, pure Rust) instead of GTK.
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 
 [profile.release]
 opt-level = 3
