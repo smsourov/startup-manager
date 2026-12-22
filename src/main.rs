@@ -788,6 +788,54 @@ fn is_windows_11() -> bool {
         .unwrap_or(false)
 }
 
+/// Iced only scans the standard font folders. Fonts that an installer registered in the Windows
+/// registry with a path somewhere else (HKLM/HKCU ...\CurrentVersion\Fonts) are invisible to it,
+/// so their files are read here and handed to the font system at startup.
+#[cfg(windows)]
+fn registered_custom_fonts() -> Vec<Vec<u8>> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use winreg::RegKey;
+
+    let system_fonts = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("windir"))
+        .map(|root| PathBuf::from(root).join("Fonts").to_string_lossy().to_lowercase());
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let Ok(key) = RegKey::predef(root)
+            .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts")
+        else {
+            continue;
+        };
+        for (name, _) in key.enum_values().filter_map(|v| v.ok()) {
+            let Ok(value) = key.get_value::<String, _>(&name) else {
+                continue;
+            };
+            let path = PathBuf::from(value.trim().trim_matches('"'));
+            let is_font = path
+                .extension()
+                .map(|e| {
+                    let e = e.to_string_lossy().to_lowercase();
+                    matches!(e.as_str(), "ttf" | "otf" | "ttc" | "otc")
+                })
+                .unwrap_or(false);
+            if !path.is_absolute() || !is_font {
+                continue; // relative names live in the Windows font folder
+            }
+            // The Windows font folder is already scanned.
+            if let Some(sys) = &system_fonts {
+                if path.to_string_lossy().to_lowercase().starts_with(sys.as_str()) {
+                    continue;
+                }
+            }
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    paths.into_iter().filter_map(|p| fs::read(p).ok()).collect()
+}
+
 /// Win11 ships "Segoe Fluent Icons"; Win10 ships "Segoe MDL2 Assets".
 #[cfg(windows)]
 fn pick_icon_font() -> Font {
@@ -1187,6 +1235,10 @@ enum Message {
     DragStart,
     DragEnd,
     Resized(Size),
+    #[cfg(windows)]
+    CustomFonts(Vec<Vec<u8>>),
+    #[cfg(windows)]
+    FontLoaded,
     View(u64),
     EditBtn(u64),
     AskDelete(u64),
@@ -1340,7 +1392,19 @@ impl App {
         };
         app.refresh_exe();
 
-        (app, window::get_oldest().map(Message::GotWindowId))
+        // Windows: load fonts that installers registered outside the standard font folder.
+        #[cfg(windows)]
+        let fonts_task = Task::perform(async { registered_custom_fonts() }, Message::CustomFonts);
+        #[cfg(not(windows))]
+        let fonts_task = Task::none();
+
+        (
+            app,
+            Task::batch([
+                window::get_oldest().map(Message::GotWindowId),
+                fonts_task,
+            ]),
+        )
     }
 
     // ───────── helpers ─────────
@@ -1829,6 +1893,14 @@ impl App {
                     self.config.left_width = self.clamp_left(p.x - PAD);
                 }
             }
+            #[cfg(windows)]
+            Message::CustomFonts(fonts) => {
+                task = Task::batch(fonts.into_iter().map(|bytes| {
+                    iced::font::load(bytes).map(|_| Message::FontLoaded)
+                }));
+            }
+            #[cfg(windows)]
+            Message::FontLoaded => {}
             Message::DragStart => self.dragging = true,
             Message::DragEnd => {
                 if self.dragging {
