@@ -30,77 +30,73 @@ cargo build --release    # target\release\script-manager.exe
 
 ## Usage
 
+- **+** (next to the title) adds an entry, **gear** opens Settings. Nothing is saved until you press
+  **Save** next to the Name field.
+- Click an entry to see its details (read-only). **Show console** (running) / **Show logs** (stopped)
+  at the top right of the panel switches to the output view; **Show details** switches back.
+- The **Start / Kill** button on each card is one button: Start while stopped, Kill while running.
+- Drag the bar between the list and the details to resize both sides (the position is remembered).
+- Minimum window size is 550x300; below about 780 px wide the action buttons move to a second row.
+
 | Field | Example |
 |---|---|
-| Command | `py`, `pwsh`, `cmd`, `node` |
+| Command | `py`, `pwsh`, `cmd`, `python3`, `bash`, `node` |
 | Arguments | `-u "C:\scripts\job.py" --flag` (typed exactly like a terminal) |
 | Start in | `C:\scripts` |
 
-- For `.bat` files use command `cmd`, arguments `/c nothing.bat`.
-- For PowerShell use `pwsh` (or `powershell`), arguments `-NoProfile -File "C:\x\a.ps1"`.
-- For Python use `py -u script.py`; `-u` makes output appear in the log immediately.
-- **Start with Windows** writes `HKCU\...\Run` -> `script-manager.exe --minimized`,
-  so the manager starts hidden in the tray.
-- Closing the window hides it to the tray. Use the tray menu (or the Quit button) to exit.
-  Quitting kills all running scripts.
-- Config: `%APPDATA%\ScriptManager\config.json`. Logs: `%APPDATA%\ScriptManager\logs\`.
+- Windows: for `.bat` files use command `cmd`, arguments `/c nothing.bat`; for PowerShell use `pwsh`
+  with `-NoProfile -File "C:\x\a.ps1"`.
+- The console shows stdout and stderr (not interactive). ANSI colour codes are stripped. Python output
+  is unbuffered automatically (`PYTHONUNBUFFERED=1`).
+- Everything a script prints is also appended to `<config>/logs/<id>_<name>.log`, with
+  `=== Started ... ===` / `=== Exited ... ===` lines. The viewer shows the last ~100 KB.
+- Windows only: "Open in its own console window" gives an entry a real console; its output is then
+  not captured by the built-in console.
 
-## v0.2 notes
+- Each entry has a free-text **Note** (multi-line while editing, shown read-only in the details);
+  it is saved with the entry and included in Export / Import.
 
-- Click an entry to view it read-only; **Edit** opens it for editing. Nothing is saved until
-  you press **Save** (next to the Name field). Leaving a modified entry asks Save / Discard / Cancel.
-- Card colour: green = runs at startup, red = does not. Darker shade = being edited.
-- `Command (found / not found)` checks `<name>.exe` / `<name>.com` in every PATH directory.
-- Right-click in an editable field -> Cut / Copy / Paste (native Windows popup; the field is
-  focused and its text selected first).
-- **Export** writes `Script-Manager_YYYY_MM_DD_HH_MM_SS.json`; **Import** appends entries
-  (new ids, existing ones are never overwritten).
-- Marker icons use *Segoe Fluent Icons* on Windows 11 and *Segoe MDL2 Assets* on Windows 10.
+## Settings
 
-## v0.3 notes
+- Start with Windows (Linux: Start at login)
+- Console and log viewer font: family name (empty = system monospace), **variant** and size.
+  - The Variant list shows the variants that are really installed for that family (for example
+    ExtraLight, Light, SemiLight, Regular, SemiBold, Bold and their italics).
+  - You can type a family ("Cascadia Code") or a Windows-style name ("Cascadia Code SemiLight");
+    the status line under the field shows what it was matched to.
+  - The exact installed face is used, so weights such as SemiLight (350) work, which Iced's own
+    weight setting cannot express.
+  - Variable fonts are not supported specially: such a font is treated like any other and drawn
+    with its default instance.
+  - On Windows, fonts registered in the registry with a path outside the Windows font folder
+    (typical for installer-based fonts) are loaded at startup too.
 
-- Only one manager runs at a time. Starting it again brings the running one to the front
-  (a second copy started with `--minimized`, i.e. by autostart, just exits silently).
-- The *Enabled* checkbox was removed. Scheduled times are active whenever the Times field has
-  valid entries; clear the field to pause a schedule.
-- **Stop all** kills every running script and cancels delayed starts that haven't fired yet.
-- "Saved." now appears on the entry's card; other notices appear in the row beside *+ Add script*.
+## Files
 
-## v0.4: Linux support
+| | Windows | Linux |
+|---|---|---|
+| Config | `%APPDATA%\StartupManager\config.json` | `~/.config/StartupManager/config.json` |
+| Logs | `...\StartupManager\logs\` | `~/.config/StartupManager/logs/` |
 
-### Build dependencies (Debian/Ubuntu names)
+The first start after the rename moves an existing `ScriptManager` folder to `StartupManager`
+and replaces the old autostart entry.
 
-```bash
-sudo apt install build-essential pkg-config libgtk-3-dev libxdo-dev \
-     libayatana-appindicator3-dev libxkbcommon-dev libwayland-dev libx11-dev
-# Fedora: gtk3-devel libxdo-devel libayatana-appindicator-gtk3-devel libxkbcommon-devel wayland-devel
-cargo run --release
-```
+## Linux notes
 
-If the build asks for `libappindicator3` instead, install `libappindicator3-dev`.
-At runtime you need a GPU driver with Vulkan/OpenGL (iced falls back to software rendering).
-
-### What differs from Windows
+Only the Rust toolchain and its linker (`cc`) are needed to build. At runtime: a GPU driver
+(Vulkan/OpenGL), X11 or Wayland, and `xdg-desktop-portal` for the Import/Export dialogs.
 
 | Area | Linux behaviour |
 |---|---|
-| Command | `python3`, `bash`, `node`, ... or a full path to an executable script (needs a shebang and `chmod +x`) |
-| Arguments | Shell-style quoting (`-u "my file.py"`). No `$VAR` or `~` expansion, because no shell is involved |
-| Executable check | Looks for an executable file named `<cmd>` in every PATH directory |
-| Kill | Each script runs in its own process group; Kill sends SIGKILL to the whole group |
-| Output | Always logged to `~/.config/ScriptManager/logs/` (no "Show console window" option) |
-| Start at login | Writes `~/.config/autostart/script-manager.desktop` |
-| Single instance | Unix socket `$XDG_RUNTIME_DIR/script-manager.sock`; starting again shows the running window |
-| Right-click menu | Small in-app Cut / Copy / Paste popup; it acts on the whole field (as on Windows) |
-| Config | `~/.config/ScriptManager/config.json` |
+| Arguments | Shell-style quoting; no `$VAR` or `~` expansion (no shell involved) |
+| Executable check | An executable file named `<cmd>` in a PATH directory |
+| Kill | SIGKILL to the script's whole process group |
+| Start at login | `~/.config/autostart/startup-manager.desktop` |
+| Single instance | Unix socket in `$XDG_RUNTIME_DIR`; starting again shows the running window |
+| Right-click menu | In-app Cut / Copy / Paste popup (acts on the whole field) |
+| Tray | Pure-Rust StatusNotifierItem (`ksni`); GNOME needs the AppIndicator extension |
 
-### Tray notes
-
-- GNOME shows tray icons only with the *AppIndicator and KStatusNotifierItem Support* extension.
-  Without it "Hide to tray" hides a window you cannot bring back from the tray; just start the
-  program again (single instance) and it shows the window.
-- If no tray icon can be created at all, "Hide to tray" minimizes instead, and an autostart launch
-  (`--minimized`) shows the window after 5 seconds, so it is never lost.
-- winit cannot hide windows on Wayland, so the manager runs through XWayland. Scripts it starts
-  still get your original Wayland environment. Set `SCRIPT_MANAGER_WAYLAND=1` to opt out
-  (hide to tray will then not work).
+Wayland: winit cannot hide windows there, so the manager runs through XWayland (scripts still get
+your original environment). `SCRIPT_MANAGER_WAYLAND=1` opts out (hide to tray then won't work).
+If no tray icon exists, "Hide to tray" minimizes instead and a `--minimized` autostart launch shows the
+window after 5 seconds.
