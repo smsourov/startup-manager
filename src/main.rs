@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use chrono::{Datelike, Local, Timelike};
 use iced::widget::{
     button, checkbox, column, container, horizontal_space, mouse_area, opaque, pick_list, row,
-    scrollable, stack, text, text_input, tooltip,
+    scrollable, stack, text, text_editor, text_input, tooltip,
 };
 use iced::{
     window, Alignment, Background, Border, Color, Element, Font, Length, Padding, Size,
@@ -125,6 +125,8 @@ struct Script {
     days: [bool; 7],
     /// true = own visible console; false = hidden, output goes to a log file.
     show_console: bool,
+    /// Free-text note about the entry.
+    note: String,
 }
 
 impl Default for Script {
@@ -140,6 +142,7 @@ impl Default for Script {
             times: String::new(),
             days: [true; 7],
             show_console: false,
+            note: String::new(),
         }
     }
 }
@@ -188,22 +191,6 @@ enum ConsoleFontStyle {
     BoldItalic,
 }
 
-const FONT_STYLES: &[ConsoleFontStyle] = &[
-    ConsoleFontStyle::Regular,
-    ConsoleFontStyle::Bold,
-    ConsoleFontStyle::Italic,
-    ConsoleFontStyle::BoldItalic,
-];
-
-impl ConsoleFontStyle {
-    fn is_bold(self) -> bool {
-        matches!(self, Self::Bold | Self::BoldItalic)
-    }
-    fn is_italic(self) -> bool {
-        matches!(self, Self::Italic | Self::BoldItalic)
-    }
-}
-
 impl std::fmt::Display for ConsoleFontStyle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -221,7 +208,10 @@ impl std::fmt::Display for ConsoleFontStyle {
 struct Settings {
     /// Font family of the console / log viewer. Empty = system monospace font.
     console_font: String,
+    /// Old fixed style (only read to migrate old config files).
     console_font_style: ConsoleFontStyle,
+    /// Chosen variant of the font family, e.g. "SemiLight" or "Bold Italic". Empty = automatic.
+    console_variant: String,
     console_font_size: f32,
 }
 
@@ -230,6 +220,7 @@ impl Default for Settings {
         Self {
             console_font: String::new(),
             console_font_style: ConsoleFontStyle::Regular,
+            console_variant: String::new(),
             console_font_size: 13.0,
         }
     }
@@ -527,6 +518,389 @@ fn intern(name: &str) -> &'static str {
     leaked
 }
 
+// ───────────────────────────── Installed fonts ─────────────────────────────
+//
+// Iced registers a font only under its *typographic* family ("Cascadia Code"), and its weight
+// setting has no step for e.g. SemiLight (350). So the manager scans the installed fonts itself,
+// lists the real variants of a family, understands Windows-style names such as
+// "Cascadia Code SemiLight", and loads a renamed copy of the exact face to draw with.
+
+#[derive(Clone)]
+struct Variant {
+    label: String,
+    weight: u16,
+    italic: bool,
+    /// Slanted rather than a true italic design.
+    oblique: bool,
+    /// OS/2 width class, 1 (ultra condensed) .. 9 (ultra expanded), 5 = normal.
+    width_class: u16,
+    id: fontdb::ID,
+    /// Other names that identify this variant ("Cascadia Code SemiLight", PostScript name, ...).
+    aliases: Vec<String>,
+}
+
+impl Variant {
+    fn display(&self) -> String {
+        self.label.clone()
+    }
+}
+
+/// Identifies one generated font copy: the face it was made from.
+type AliasKey = fontdb::ID;
+
+struct FamilyEntry {
+    name: String,
+    variants: Vec<Variant>,
+}
+
+struct FontCatalog {
+    db: fontdb::Database,
+    families: Vec<FamilyEntry>,
+    by_name: HashMap<String, usize>,
+    aliases: HashMap<String, (usize, usize)>,
+}
+
+impl std::fmt::Debug for FontCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FontCatalog({} families)", self.families.len())
+    }
+}
+
+impl FontCatalog {
+    /// Family name, or an alias that also names one variant.
+    fn find(&self, name: &str) -> Option<(usize, Option<usize>)> {
+        let key = name.trim().to_lowercase();
+        if let Some(&family) = self.by_name.get(&key) {
+            return Some((family, None));
+        }
+        self.aliases.get(&key).map(|&(f, v)| (f, Some(v)))
+    }
+
+    fn pick_variant(&self, family: usize, wanted: &str, alias: Option<usize>) -> usize {
+        let variants = &self.families[family].variants;
+        let wanted = wanted.trim().to_lowercase();
+        if !wanted.is_empty() {
+            if let Some(i) = variants.iter().position(|v| {
+                v.display().to_lowercase() == wanted || v.label.to_lowercase() == wanted
+            }) {
+                return i;
+            }
+        }
+        if let Some(a) = alias {
+            return a;
+        }
+        // Otherwise the upright face closest to Regular.
+        variants
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, v)| (v.italic as u8, (v.weight as i32 - 400).abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+}
+
+/// Preferred English name string, else any Unicode one.
+fn name_string(face: &ttf_parser::Face, id: u16) -> Option<String> {
+    let mut fallback = None;
+    for name in face.names() {
+        if name.name_id != id || !name.is_unicode() {
+            continue;
+        }
+        let Some(text) = name.to_string() else {
+            continue;
+        };
+        if name.language_id == 0x0409 {
+            return Some(text);
+        }
+        fallback.get_or_insert(text);
+    }
+    fallback
+}
+
+/// Family name + variant (with its alias names) of one font face.
+fn parse_face(id: fontdb::ID, data: &[u8], index: u32) -> Vec<(String, Variant)> {
+    let Ok(face) = ttf_parser::Face::parse(data, index) else {
+        return Vec::new();
+    };
+    let Some(family) = name_string(&face, 16).or_else(|| name_string(&face, 1)) else {
+        return Vec::new();
+    };
+    let subfamily = name_string(&face, 17)
+        .or_else(|| name_string(&face, 2))
+        .unwrap_or_else(|| "Regular".to_string());
+
+    let mut aliases = Vec::new();
+    if let Some(gdi) = name_string(&face, 1) {
+        if !gdi.eq_ignore_ascii_case(&family) {
+            aliases.push(gdi); // e.g. "Cascadia Code SemiLight"
+        }
+    }
+    aliases.extend(name_string(&face, 4)); // full name
+    aliases.extend(name_string(&face, 6)); // PostScript name
+
+    vec![(
+        family,
+        Variant {
+            label: subfamily,
+            weight: face.weight().to_number(),
+            italic: face.is_italic() || face.is_oblique(),
+            oblique: face.is_oblique() && !face.is_italic(),
+            width_class: face.width().to_number(),
+            id,
+            aliases,
+        },
+    )]
+}
+
+/// Scans all installed fonts (including Windows fonts registered outside the font folder).
+fn build_font_catalog() -> FontCatalog {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    #[cfg(windows)]
+    for path in registered_custom_font_paths() {
+        let _ = db.load_font_file(path);
+    }
+
+    let ids: Vec<fontdb::ID> = db.faces().map(|f| f.id).collect();
+    let mut found: Vec<(String, Variant)> = Vec::new();
+    for id in ids {
+        if let Some(list) = db.with_face_data(id, |data, index| parse_face(id, data, index)) {
+            found.extend(list);
+        }
+    }
+
+    // Group the faces by family.
+    let mut families: Vec<FamilyEntry> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for (family, variant) in found {
+        let key = family.to_lowercase();
+        let at = match index.get(&key) {
+            Some(&i) => i,
+            None => {
+                families.push(FamilyEntry {
+                    name: family,
+                    variants: Vec::new(),
+                });
+                index.insert(key, families.len() - 1);
+                families.len() - 1
+            }
+        };
+        let list = &mut families[at].variants;
+        match list.iter_mut().find(|v| {
+            v.weight == variant.weight
+                && v.italic == variant.italic
+                && v.width_class == variant.width_class
+        }) {
+            Some(existing) => existing.aliases.extend(variant.aliases),
+            None => list.push(variant),
+        }
+    }
+    families.sort_by_key(|f| f.name.to_lowercase());
+    for f in &mut families {
+        f.variants.sort_by_key(|v| (v.weight, v.italic));
+    }
+
+    let mut by_name = HashMap::new();
+    let mut aliases = HashMap::new();
+    for (fi, f) in families.iter().enumerate() {
+        by_name.insert(f.name.to_lowercase(), fi);
+        for (vi, v) in f.variants.iter().enumerate() {
+            for a in &v.aliases {
+                aliases.entry(a.to_lowercase()).or_insert((fi, vi));
+            }
+        }
+    }
+
+    FontCatalog {
+        db,
+        families,
+        by_name,
+        aliases,
+    }
+}
+
+fn table_checksum(table: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    for chunk in table.chunks(4) {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        sum = sum.wrapping_add(u32::from_be_bytes(word));
+    }
+    sum
+}
+
+/// Minimal `name` table that only says: family = `family`, style = Regular.
+fn build_name_table(family: &str) -> Vec<u8> {
+    let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(|u| u.to_be_bytes()).collect() };
+    let postscript: String = family.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let entries: [(u16, Vec<u8>); 4] = [
+        (1, utf16(family)),
+        (2, utf16("Regular")),
+        (4, utf16(family)),
+        (6, utf16(&postscript)),
+    ];
+    let mut records = Vec::new();
+    let mut strings = Vec::new();
+    for (id, text) in &entries {
+        records.extend_from_slice(&3u16.to_be_bytes()); // platform: Windows
+        records.extend_from_slice(&1u16.to_be_bytes()); // encoding: Unicode BMP
+        records.extend_from_slice(&0x0409u16.to_be_bytes()); // English (US)
+        records.extend_from_slice(&id.to_be_bytes());
+        records.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        records.extend_from_slice(&(strings.len() as u16).to_be_bytes());
+        strings.extend_from_slice(text);
+    }
+    let mut table = Vec::new();
+    table.extend_from_slice(&0u16.to_be_bytes()); // format 0
+    table.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+    table.extend_from_slice(&((6 + 12 * entries.len()) as u16).to_be_bytes());
+    table.extend(records);
+    table.extend(strings);
+    table
+}
+
+/// Table directory of one face (also works for a face inside a .ttc collection).
+fn read_font_tables(data: &[u8], face_index: u32) -> Option<(Vec<u8>, Vec<([u8; 4], Vec<u8>)>)> {
+    let be16 = |o: usize| -> Option<u16> {
+        Some(u16::from_be_bytes(data.get(o..o + 2)?.try_into().ok()?))
+    };
+    let be32 = |o: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(data.get(o..o + 4)?.try_into().ok()?))
+    };
+
+    // Font collections (.ttc): 'ttcf', version, count, then one offset per face.
+    let base = if data.get(0..4)? == b"ttcf" {
+        be32(12 + 4 * face_index as usize)? as usize
+    } else {
+        0
+    };
+    let version = data.get(base..base + 4)?.to_vec();
+    let table_count = be16(base + 4)? as usize;
+
+    let mut tables = Vec::with_capacity(table_count + 4);
+    for i in 0..table_count {
+        let record = base + 12 + 16 * i;
+        let tag = <[u8; 4]>::try_from(data.get(record..record + 4)?).ok()?;
+        let offset = be32(record + 8)? as usize;
+        let length = be32(record + 12)? as usize;
+        tables.push((tag, data.get(offset..offset.checked_add(length)?)?.to_vec()));
+    }
+    Some((version, tables))
+}
+
+/// Writes a standalone sfnt font from its tables.
+fn assemble_font(version: Vec<u8>, mut tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+    tables.sort_by(|a, b| a.0.cmp(&b.0));
+    let n = tables.len();
+    let mut pow = 1usize;
+    let mut entry_selector = 0u16;
+    while pow * 2 <= n {
+        pow *= 2;
+        entry_selector += 1;
+    }
+    let search_range = (pow * 16) as u16;
+    let range_shift = (n * 16) as u16 - search_range;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&version);
+    out.extend_from_slice(&(n as u16).to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let directory_end = 12 + 16 * n;
+    let mut body: Vec<u8> = Vec::new();
+    for (tag, table) in &tables {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&table_checksum(table).to_be_bytes());
+        out.extend_from_slice(&((directory_end + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(&(table.len() as u32).to_be_bytes());
+        body.extend_from_slice(table);
+        while body.len() % 4 != 0 {
+            body.push(0);
+        }
+    }
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Standalone copy of one face of a font file whose family name is `family`. Drawing with that
+/// name selects exactly this face, whatever its weight (e.g. SemiLight = 350).
+fn font_with_family_name(data: &[u8], face_index: u32, family: &str) -> Option<Vec<u8>> {
+    let (version, mut tables) = read_font_tables(data, face_index)?;
+    tables.retain(|(tag, _)| tag != b"name" && tag != b"DSIG");
+    tables.push((*b"name", build_name_table(family)));
+    make_upright_regular(&mut tables);
+    Some(assemble_font(version, tables))
+}
+
+/// Marks a font as upright, normal width and regular in its OS/2, head and post tables, so a
+/// request for (Normal, Normal) always matches it. The outlines are not touched.
+fn make_upright_regular(tables: &mut [([u8; 4], Vec<u8>)]) {
+    for (tag, table) in tables.iter_mut() {
+        match &tag[..] {
+            b"OS/2" => {
+                if table.len() >= 8 {
+                    table[6..8].copy_from_slice(&5u16.to_be_bytes()); // usWidthClass: normal
+                }
+                if table.len() >= 64 {
+                    let selection = u16::from_be_bytes([table[62], table[63]]);
+                    // clear italic / bold / oblique, set "regular"
+                    let selection = (selection & !(0x0001 | 0x0020 | 0x0200)) | 0x0040;
+                    table[62..64].copy_from_slice(&selection.to_be_bytes());
+                }
+            }
+            b"head" if table.len() >= 46 => {
+                table[44..46].copy_from_slice(&0u16.to_be_bytes()); // macStyle
+            }
+            b"post" if table.len() >= 8 => {
+                table[4..8].copy_from_slice(&0u32.to_be_bytes()); // italicAngle
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parses a generated font the way the text engine will, and checks that it registers as `alias`.
+fn verify_generated_font(bytes: &[u8], alias: &str) -> bool {
+    let mut db = fontdb::Database::new();
+    db.load_font_data(bytes.to_vec());
+    let found = db
+        .faces()
+        .any(|face| face.families.iter().any(|(name, _)| name == alias));
+    found
+}
+
+fn iced_stretch(width_class: u16) -> iced::font::Stretch {
+    use iced::font::Stretch;
+    match width_class {
+        1 => Stretch::UltraCondensed,
+        2 => Stretch::ExtraCondensed,
+        3 => Stretch::Condensed,
+        4 => Stretch::SemiCondensed,
+        6 => Stretch::SemiExpanded,
+        7 => Stretch::Expanded,
+        8 => Stretch::ExtraExpanded,
+        9 => Stretch::UltraExpanded,
+        _ => Stretch::Normal,
+    }
+}
+
+fn iced_weight(weight: u16) -> iced::font::Weight {
+    use iced::font::Weight;
+    match ((weight as f32 / 100.0).round() as u32).clamp(1, 9) {
+        1 => Weight::Thin,
+        2 => Weight::ExtraLight,
+        3 => Weight::Light,
+        4 => Weight::Normal,
+        5 => Weight::Medium,
+        6 => Weight::Semibold,
+        7 => Weight::Bold,
+        8 => Weight::ExtraBold,
+        _ => Weight::Black,
+    }
+}
+
 // ───────────────────────────── Executable lookup (PATH) ─────────────────────────────
 
 fn candidate_names(cmd: &str) -> Vec<String> {
@@ -792,7 +1166,7 @@ fn is_windows_11() -> bool {
 /// registry with a path somewhere else (HKLM/HKCU ...\CurrentVersion\Fonts) are invisible to it,
 /// so their files are read here and handed to the font system at startup.
 #[cfg(windows)]
-fn registered_custom_fonts() -> Vec<Vec<u8>> {
+fn registered_custom_font_paths() -> Vec<PathBuf> {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     use winreg::RegKey;
 
@@ -833,7 +1207,15 @@ fn registered_custom_fonts() -> Vec<Vec<u8>> {
             }
         }
     }
-    paths.into_iter().filter_map(|p| fs::read(p).ok()).collect()
+    paths
+}
+
+#[cfg(windows)]
+fn registered_custom_fonts() -> Vec<Vec<u8>> {
+    registered_custom_font_paths()
+        .into_iter()
+        .filter_map(|p| fs::read(p).ok())
+        .collect()
 }
 
 /// Win11 ships "Segoe Fluent Icons"; Win10 ships "Segoe MDL2 Assets".
@@ -1197,6 +1579,15 @@ struct App {
     dragging: bool,
     cursor: Point,
 
+    // Installed-font catalog and the exact-face copy used for the console font
+    font_catalog: Option<Arc<FontCatalog>>,
+    console_alias: Option<(AliasKey, &'static str)>,
+    alias_pending: Option<AliasKey>,
+    alias_error: Option<(AliasKey, String)>,
+    // Editor state of the note field (kept in sync with the draft)
+    note_content: text_editor::Content,
+    alias_counter: u32,
+
     // Windows: tray icon lives here, plus the native Cut/Copy/Paste popup.
     #[cfg(windows)]
     hwnd: isize,
@@ -1226,7 +1617,11 @@ enum Message {
     OpenSettings,
     CloseSettings,
     FontName(String),
-    FontStyle(ConsoleFontStyle),
+    FontVariant(String),
+    CatalogReady(Arc<FontCatalog>),
+    AliasBytes(AliasKey, String, Result<Vec<u8>, String>),
+    AliasLoaded(AliasKey, String),
+    NoteAction(text_editor::Action),
     FontSizeStep(f32),
     ToggleOutput,
     CopyOutput,
@@ -1322,7 +1717,13 @@ impl App {
         let log_dir = dir.join("logs");
         let _ = fs::create_dir_all(&log_dir);
         let config_path = dir.join("config.json");
-        let config = load_config(&config_path);
+        let mut config = load_config(&config_path);
+        // Old config files stored a fixed style (Bold, Italic, ...): keep it as the variant.
+        if config.settings.console_variant.is_empty()
+            && config.settings.console_font_style != ConsoleFontStyle::Regular
+        {
+            config.settings.console_variant = config.settings.console_font_style.to_string();
+        }
         // Re-register on every start: repairs the entry after the rename or after moving the exe.
         if config.start_with_windows {
             let _ = set_autostart(true);
@@ -1387,6 +1788,12 @@ impl App {
             win_w: 1000.0,
             dragging: false,
             cursor: Point::ORIGIN,
+            font_catalog: None,
+            console_alias: None,
+            alias_pending: None,
+            alias_error: None,
+            note_content: text_editor::Content::new(),
+            alias_counter: 0,
             #[cfg(not(windows))]
             field_menu: None,
         };
@@ -1403,6 +1810,10 @@ impl App {
             Task::batch([
                 window::get_oldest().map(Message::GotWindowId),
                 fonts_task,
+                Task::perform(
+                    async { Arc::new(build_font_catalog()) },
+                    Message::CatalogReady,
+                ),
             ]),
         )
     }
@@ -1497,6 +1908,15 @@ impl App {
                 });
                 self.selected = Some(id);
             }
+        }
+        // The note editor starts from the note of the entry being edited.
+        if matches!(nav, Nav::Edit(_) | Nav::Add) {
+            let note = self
+                .draft
+                .as_ref()
+                .map(|d| d.script.note.clone())
+                .unwrap_or_default();
+            self.note_content = text_editor::Content::with_text(&note);
         }
     }
 
@@ -1617,28 +2037,117 @@ impl App {
         width.clamp(MIN_LEFT, max_left)
     }
 
-    fn console_font(&self) -> Font {
+    /// (family, variant) of the configured console font in the installed-font catalog.
+    fn resolve_console(&self) -> Option<(usize, usize)> {
+        let catalog = self.font_catalog.as_ref()?;
         let st = &self.config.settings;
         let name = st.console_font.trim();
-        let family = if name.is_empty() {
-            iced::font::Family::Monospace
-        } else {
-            iced::font::Family::Name(intern(name))
-        };
-        Font {
+        if name.is_empty() {
+            return None;
+        }
+        let (family, alias_variant) = catalog.find(name)?;
+        Some((
             family,
-            weight: if st.console_font_style.is_bold() {
+            catalog.pick_variant(family, &st.console_variant, alias_variant),
+        ))
+    }
+
+    fn alias_key(&self, variant: &Variant) -> AliasKey {
+        variant.id
+    }
+
+    fn console_font(&self) -> Font {
+        let st = &self.config.settings;
+
+        if let (Some((fi, vi)), Some(catalog)) = (self.resolve_console(), self.font_catalog.as_ref())
+        {
+            let family = &catalog.families[fi];
+            let variant = &family.variants[vi];
+            // Exact face through the renamed copy, once it is loaded.
+            if let Some((key, alias)) = &self.console_alias {
+                if *key == self.alias_key(variant) {
+                    return Font {
+                        family: iced::font::Family::Name(*alias),
+                        ..Font::DEFAULT
+                    };
+                }
+            }
+            // Until then: the family with the face's own weight, style and width.
+            return Font {
+                family: iced::font::Family::Name(intern(&family.name)),
+                weight: iced_weight(variant.weight),
+                stretch: iced_stretch(variant.width_class),
+                style: if variant.oblique {
+                    iced::font::Style::Oblique
+                } else if variant.italic {
+                    iced::font::Style::Italic
+                } else {
+                    iced::font::Style::Normal
+                },
+                ..Font::DEFAULT
+            };
+        }
+
+        // Font not (yet) in the catalog: use the typed name and read bold/italic from the label.
+        let label = st.console_variant.to_lowercase();
+        let name = st.console_font.trim();
+        Font {
+            family: if name.is_empty() {
+                iced::font::Family::Monospace
+            } else {
+                iced::font::Family::Name(intern(name))
+            },
+            weight: if label.contains("bold") {
                 iced::font::Weight::Bold
             } else {
                 iced::font::Weight::Normal
             },
-            style: if st.console_font_style.is_italic() {
+            style: if label.contains("italic") || label.contains("oblique") {
                 iced::font::Style::Italic
             } else {
                 iced::font::Style::Normal
             },
             ..Font::DEFAULT
         }
+    }
+
+    /// Starts loading a renamed copy of the selected face, so it is drawn exactly.
+    fn ensure_console_alias(&mut self) -> Task<Message> {
+        let Some(catalog) = self.font_catalog.clone() else {
+            return Task::none();
+        };
+        let Some((fi, vi)) = self.resolve_console() else {
+            return Task::none();
+        };
+        let id = catalog.families[fi].variants[vi].id;
+        if self.alias_pending == Some(id)
+            || self.console_alias.as_ref().is_some_and(|(k, _)| *k == id)
+        {
+            return Task::none();
+        }
+        self.alias_pending = Some(id);
+        self.alias_counter += 1;
+        let alias = format!("Startup Manager Console {}", self.alias_counter);
+        Task::perform(
+            async move {
+                let result = match catalog
+                    .db
+                    .with_face_data(id, |data, index| font_with_family_name(data, index, &alias))
+                {
+                    None => Err("the font file could not be read".to_string()),
+                    Some(None) => Err("the font could not be converted (unsupported tables)".to_string()),
+                    Some(Some(bytes)) => {
+                        if verify_generated_font(&bytes, &alias) {
+                            Ok(bytes)
+                        } else {
+                            Err("the generated copy was rejected by the font parser".to_string())
+                        }
+                    }
+                };
+                (id, alias, result)
+            },
+            |(key, alias, result)| Message::AliasBytes(key, alias, result),
+        )
     }
 
     fn kill_all(&mut self) {
@@ -1744,11 +2253,38 @@ impl App {
             Message::CloseSettings => self.settings_open = false,
             Message::FontName(v) => {
                 self.config.settings.console_font = v;
+                self.config.settings.console_variant.clear(); // a new family: pick its default variant
                 self.save();
             }
-            Message::FontStyle(st) => {
-                self.config.settings.console_font_style = st;
+            Message::FontVariant(v) => {
+                self.config.settings.console_variant = v;
                 self.save();
+            }
+            Message::CatalogReady(catalog) => self.font_catalog = Some(catalog),
+            Message::AliasBytes(key, alias, result) => match result {
+                Ok(bytes) => {
+                    task = iced::font::load(bytes)
+                        .map(move |_| Message::AliasLoaded(key.clone(), alias.clone()));
+                }
+                // `alias_pending` stays set, so the same font is not retried in a loop.
+                Err(reason) => self.alias_error = Some((key, reason)),
+            },
+            Message::AliasLoaded(key, alias) => {
+                if self.alias_pending.as_ref() == Some(&key) {
+                    self.alias_pending = None;
+                }
+                if self.alias_error.as_ref().is_some_and(|(k, _)| *k == key) {
+                    self.alias_error = None;
+                }
+                self.console_alias = Some((key, intern(&alias)));
+            }
+            Message::NoteAction(action) => {
+                let is_edit = action.is_edit();
+                self.note_content.perform(action);
+                if is_edit {
+                    let note = self.note_content.text().trim_end_matches('\n').to_string();
+                    self.edit_draft(|s| s.note = note);
+                }
             }
             Message::FontSizeStep(d) => {
                 let size = self.config.settings.console_font_size;
@@ -1991,6 +2527,10 @@ impl App {
             self.refresh_exe();
         }
         self.ensure_log();
+        if !is_tick {
+            let alias_task = self.ensure_console_alias();
+            task = Task::batch([task, alias_task]);
+        }
         task
     }
 
@@ -2483,6 +3023,70 @@ impl App {
             ..container::Style::default()
         });
 
+        // Installed-font lookup: what the typed name resolves to, and its real variants.
+        let name = st.console_font.trim();
+        let (status, status_color): (String, Color) = match (name.is_empty(), self.font_catalog.as_ref()) {
+            (true, _) => ("Using the system monospace font.".into(), GRAY),
+            (false, None) => ("Scanning installed fonts…".into(), GRAY),
+            (false, Some(catalog)) => match catalog.find(name) {
+                Some((fi, alias_variant)) => {
+                    let family = &catalog.families[fi];
+                    let matched = alias_variant
+                        .map(|vi| format!("; \"{name}\" is the variant {}", family.variants[vi].label))
+                        .unwrap_or_default();
+                    (
+                        format!(
+                            "Found: {} ({} variant(s) installed{matched})",
+                            family.name,
+                            family.variants.len()
+                        ),
+                        GREEN,
+                    )
+                }
+                None => ("Not found among the installed fonts.".into(), RED),
+            },
+        };
+        let (variant_options, variant_selected): (Vec<String>, Option<String>) =
+            match (self.resolve_console(), self.font_catalog.as_ref()) {
+                (Some((fi, vi)), Some(catalog)) => {
+                    let family = &catalog.families[fi];
+                    (
+                        family.variants.iter().map(|v| v.display()).collect(),
+                        Some(family.variants[vi].display()),
+                    )
+                }
+                _ => (
+                    ["Regular", "Bold", "Italic", "Bold Italic"]
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    Some(if st.console_variant.is_empty() {
+                        "Regular".to_string()
+                    } else {
+                        st.console_variant.clone()
+                    }),
+                ),
+            };
+        let alias_note: Element<Message> =
+            match (self.resolve_console(), self.font_catalog.as_ref(), &self.alias_error) {
+                (Some((fi, vi)), Some(catalog), Some((key, reason)))
+                    if *key == self.alias_key(&catalog.families[fi].variants[vi]) =>
+                {
+                    text(format!(
+                        "Could not prepare this font: {reason}. Its family name is used instead, which the text engine may not match."
+                    ))
+                    .size(12)
+                    .color(RED)
+                    .into()
+                }
+                _ => column![].into(),
+            };
+        let variant_hint: Element<Message> =
+            text("Use a family (\"Cascadia Code\") or a style name (\"Cascadia Code SemiLight\").")
+                .size(12)
+                .color(GRAY)
+                .into();
+
         let content = column![
             text("Settings").size(22),
             checkbox(AUTOSTART_LABEL, self.config.start_with_windows)
@@ -2498,13 +3102,13 @@ impl App {
                     Message::FontName
                 )
             ),
-            text("Leave empty for the system monospace font. An uninstalled font falls back to it.")
-                .size(12)
-                .color(GRAY),
+            text(status).size(12).color(status_color),
+            alias_note,
             field(
-                "Type",
-                pick_list(FONT_STYLES, Some(st.console_font_style), Message::FontStyle)
+                "Variant",
+                pick_list(variant_options, variant_selected, Message::FontVariant)
             ),
+            variant_hint,
             field("Size", size_row),
             preview,
             row![
@@ -2770,6 +3374,30 @@ impl App {
             "Comma separated, 24h local time, e.g. 08:30, 17:00"
         };
 
+        // Note: multi-line editor while editing, plain text otherwise.
+        let note_el: Element<Message> = if editable {
+            text_editor(&self.note_content)
+                .placeholder("Notes about this entry…")
+                .on_action(Message::NoteAction)
+                .height(110)
+                .into()
+        } else {
+            let empty = s.note.trim().is_empty();
+            container(
+                text(if empty { "(no note)" } else { s.note.as_str() })
+                    .size(14)
+                    .color(if empty {
+                        GRAY
+                    } else {
+                        Color::from_rgb(0.85, 0.85, 0.85)
+                    }),
+            )
+            .padding(8)
+            .width(Length::Fill)
+            .style(container::bordered_box)
+            .into()
+        };
+
         // Windows can give a script its own console window; Linux always logs to a file.
         #[cfg(windows)]
         let console_opt: Element<Message> = checkbox(
@@ -2786,6 +3414,7 @@ impl App {
 
         column![
             field("Name", name_row),
+            field("Note", note_el),
             field_el(
                 cmd_label,
                 tinput(
